@@ -1,0 +1,14 @@
+/// Times of day for people to read.
+namespace lens.core
+
+/// The local date and time of a Unix time in nanoseconds.
+pub fn local_time(ns: u64, offset_s: i64) -> std.time.DateTime {
+    std.time.at_offset(std.time.Timestamp { ns: std.num.min(ns, 9_223_372_036_854_775_807).to_i64() }, offset_s)
+}
+
+/// `18:04:09.123`
+pub fn put_clock(mut out: str, time: std.time.TimeOfDay) {
+    out.push(std.time.format_time(std.time.TimeOfDay { nano: 0, ..time }))
+    out.push(".")
+    std.text.push_u64_pad_start(mut out, time.nano.to_u64() / 1_000_000, 3, std.text.Char('0'))
+}

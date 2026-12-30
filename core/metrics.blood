@@ -1,0 +1,62 @@
+/// Counts the data points of a metrics export. Metrics are not stored yet, and an exporter must be
+/// told how many points were dropped.
+namespace lens.core
+
+/// The points of one metric: gauge (5), sum (7), histogram (9), exponential histogram (10) or
+/// summary (11), each holding its points in field 1.
+fn points_in(metric: proto.Reader, data: [u8]) -> u64 fails { proto.Error } {
+    let r = metric
+    let count: u64 = 0
+    while r.next(data)? is .Some(f) {
+        if !(f.number() is 5 | 7 | 9 | 10 | 11) { continue }
+        let points = r.child(data, f)?
+        while points.next(data)? is .Some(p) { if p.number() == 1 { count += 1 } }
+    }
+    count
+}
+
+fn count_points(data: [u8], d: Decoding) -> u64 fails { proto.Error } {
+    let count: u64 = 0
+    let top = proto.Reader.new(data, options(d))?
+    while top.next(data)? is .Some(outer) {
+        if outer.number() != 1 { continue }
+        let group = top.child(data, outer)?
+        while group.next(data)? is .Some(f) {
+            if f.number() != 2 { continue }
+            let scope = group.child(data, f)?
+            while scope.next(data)? is .Some(m) { if m.number() == 2 { count += points_in(scope.child(data, m)?, data)? } }
+        }
+    }
+    count
+}
+
+/// Counts the points of an `ExportMetricsServiceRequest`.
+pub fn count_metric_points(data: [u8], d: Decoding) -> u64 fails { BadPayload } {
+    count_points(data, d) catch { proto.Error { at, fault } => fail BadPayload { at, reason: "invalid Protobuf: $fault" } }
+}
+
+/// Counts the points of an `ExportMetricsServiceRequest` in OTLP/JSON.
+pub fn count_metric_points_json(data: [u8]) -> u64 fails { BadPayload } {
+    let doc = std.json.Doc.parse_bytes(data) catch { e => fail BadPayload { at: e.offset(), reason: "invalid JSON: ${e.format()}" } }
+    let count: u64 = 0
+    let .Some(groups) = array_in(doc.root(), "resourceMetrics")? else { return 0 }
+    let each_group = groups.elems()
+    while each_group.next(groups) is .Some(g) {
+        let .Some(scopes) = array_in(g, "scopeMetrics")? else { continue }
+        let each_scope = scopes.elems()
+        while each_scope.next(scopes) is .Some(s) {
+            let .Some(metrics) = array_in(s, "metrics")? else { continue }
+            let each = metrics.elems()
+            while each.next(metrics) is .Some(m) {
+                for kind in ["gauge", "sum", "histogram", "exponentialHistogram", "summary"] {
+                    let .Some(body) = m.get(kind) else { continue }
+                    if array_in(body, "dataPoints")? is .Some(points) {
+                        let each_point = points.elems()
+                        while each_point.next(points) is .Some(_) { count += 1 }
+                    }
+                }
+            }
+        }
+    }
+    count
+}

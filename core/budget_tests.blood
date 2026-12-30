@@ -1,0 +1,36 @@
+/// Limits on memory requests in the code that runs for every log. A stray `.clone()` breaks them.
+namespace lens.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn matches_for_free(f: Filter, c: Candidate) -> bool { f.matches(c) }
+
+@budget(max_heap_allocs: 16)
+fn parse_cheaply(mut p: LineParser, rx: Redactor, line: str) -> Line { p.parse(rx, line, 5) }
+
+@budget(max_heap_allocs: 120)
+fn decode_cheaply(rx: Redactor, data: [u8]) -> Batch fails { BadPayload } { decode_logs(rx, data, AT)? }
+
+test "filtering a log allocates nothing" {
+    let log = Log {
+        time_ns: 1, observed_ns: 1, severity: ERROR, body: "Connection reset by upstream peer after 30s"
+        attributes: "{\"http.route\":\"/api/users/:id\",\"http.method\":\"GET\"}"
+    }
+    for query in ["reset peer", "level>=warn", "service=api", "@http.method=get", "-missing", "missing OR \"by upstream\"", "users"] {
+        assert matches_for_free(Filter.parse(query)?, log.candidate("api"))
+    }
+}
+
+test "reading a line allocates only what the log keeps" {
+    let rx = rules()?
+    let p = LineParser.new(.Pipe)
+    let line = "{\"ts\":\"2026-12-30T18:00:00.123Z\",\"level\":\"info\",\"msg\":\"request finished without any trouble\",\"http\":{\"route\":\"/api/users/:id\"},\"user_id\":\"u-1234567890\"}"
+    // The first line sizes the buffers that later lines use again.
+    let _ = p.parse(rx, line, 5)
+    assert parse_cheaply(mut p, rx, line).log.severity == INFO
+    let _ = parse_cheaply(mut p, rx, "2026-12-30 18:00:00 WARN worker-7 finished job in 90ms queue=default")
+}
+
+test "decoding a request allocates per log, not per field" {
+    let one = log_record(TraceId { hi: 1, lo: 2 }.to_bytes())
+    assert decode_cheaply(rules()?, fixtures.request("api", "app", [one.clone(), one.clone(), one.clone(), one.clone()]))?.len() == 4
+}

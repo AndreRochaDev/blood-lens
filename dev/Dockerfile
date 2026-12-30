@@ -5,7 +5,7 @@ FROM ubuntu:24.04
 ARG BLOOD_VERSION=0.0.28
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git clang lld python3 python3-venv sqlite3 \
+ && apt-get install -y --no-install-recommends ca-certificates curl git clang lld python3 python3-venv sqlite3 tmux \
  && rm -rf /var/lib/apt/lists/*
 
 # Same steps as Blood's documented manual install: keep `blood` and `std-store` together, verify SHA-256.

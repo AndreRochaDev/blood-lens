@@ -1,0 +1,20 @@
+namespace lens.core
+
+fn points(kind: proto.FieldNumber, count: u64) -> Vec<u8> {
+    let data = proto.Writer.new()
+    // An empty point, one with a field, and a setting of the metric that is not a point.
+    for i in 0..count { let p = proto.Writer.new(); if i > 0 { p.fixed64(3, i) }; data.message(1, p.finish()) }
+    data.present_int64(2, 2)
+    let metric = proto.Writer.new()
+    metric.string(1, "requests")
+    metric.message(kind, data.finish())
+    metric.finish()
+}
+
+test "every kind of metric point is counted" {
+    let export = fixtures.request("api", "app", [points(5, 1), points(7, 2), points(9, 3), points(10, 4), points(11, 5), points(12, 6)])
+    assert count_metric_points(export, AT)? == 15
+    assert count_metric_points([], AT)? == 0
+    let cut = try { count_metric_points(export[..export.len() - 1], AT)? }
+    assert cut is .Err(_)
+}

@@ -1,0 +1,256 @@
+/// Decodes OTLP/JSON export requests. Integers may be strings, as the spec asks, or plain numbers,
+/// as people write them by hand. Unknown fields are ignored.
+namespace lens.core
+
+fn text_of(n: std.json.DocNode, name: str) -> str {
+    if n.get(name) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Zero when the field is missing or is not a whole number.
+fn unsigned_of(n: std.json.DocNode, name: str) -> u64 {
+    let .Some(v) = n.get(name) else { return 0 }
+    if v.as_str() is .Some(text) { std.num.parse_u64(text) ?? 0 } else { v.as_u64() ?? 0 }
+}
+
+fn signed_value(v: std.json.DocNode) -> i64 {
+    if v.as_str() is .Some(text) { std.num.parse_i64(text) ?? 0 } else { v.as_i64() ?? 0 }
+}
+
+/// `doubleValue` may be the strings "NaN", "Infinity" and "-Infinity".
+fn double_value(v: std.json.DocNode) -> f64 {
+    let .Some(text) = v.as_str() else { return v.as_f64() ?? std.f64.NAN }
+    match text {
+        "Infinity" => std.f64.INFINITY
+        "-Infinity" => -std.f64.INFINITY
+        _ => std.num.parse_f64(text) ?? std.f64.NAN
+    }
+}
+
+fn put_pairs(rx: Redactor, mut w: AttrWriter, pairs: Option<std.json.DocNode>) {
+    let .Some(list) = pairs else { return }
+    let items = list.elems()
+    while items.next(list) is .Some(pair) {
+        let mark = w.enter(rx, text_of(pair, "key"))
+        if pair.get("value") is .Some(value) { put_value(rx, mut w, value) } else { w.null() }
+        w.leave(mark)
+    }
+}
+
+/// Writes one `AnyValue` at the open key. A key-value list goes one level deeper.
+fn put_value(rx: Redactor, mut w: AttrWriter, any: std.json.DocNode) {
+    if any.get("stringValue") is .Some(v) { w.text(rx, v.as_str_bytes() ?? "") }
+    else if any.get("intValue") is .Some(v) { w.int(signed_value(v)) }
+    else if any.get("boolValue") is .Some(v) { w.bool(v.as_bool() ?? false) }
+    else if any.get("doubleValue") is .Some(v) { w.double(double_value(v)) }
+    else if any.get("kvlistValue") is .Some(v) { put_pairs(rx, mut w, v.get("values")) }
+    else {
+        let out = std.bytes.Bytes.new()
+        value_to_json(rx, any, mut out)
+        w.json(out)
+    }
+}
+
+/// Appends one `AnyValue` as plain JSON, keeping its nesting.
+fn value_to_json(rx: Redactor, any: std.json.DocNode, mut out: std.bytes.Bytes) {
+    if any.get("stringValue") is .Some(v) { put_text(rx, v.as_str_bytes() ?? "", mut out) }
+    else if any.get("bytesValue") is .Some(v) { put_text(rx, v.as_str_bytes() ?? "", mut out) }
+    else if any.get("intValue") is .Some(v) { out.push_i64(signed_value(v)) }
+    else if any.get("boolValue") is .Some(v) { out.push_str(if v.as_bool() ?? false { "true" } else { "false" }) }
+    else if any.get("doubleValue") is .Some(v) { put_double(double_value(v), mut out) }
+    else if any.get("arrayValue") is .Some(v) {
+        out.push_byte('[')
+        if v.get("values") is .Some(list) {
+            let items = list.elems()
+            let first = true
+            while items.next(list) is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                value_to_json(rx, item, mut out)
+            }
+        }
+        out.push_byte(']')
+    }
+    else if any.get("kvlistValue") is .Some(v) {
+        out.push_byte('{')
+        if v.get("values") is .Some(list) {
+            let items = list.elems()
+            let first = true
+            while items.next(list) is .Some(pair) {
+                if !first { out.push_byte(',') }
+                first = false
+                let key = text_of(pair, "key")
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                if rx.hides(key) { std.json.push_str(mut out, REDACTED) }
+                else if pair.get("value") is .Some(value) { value_to_json(rx, value, mut out) }
+                else { out.push_str("null") }
+            }
+        }
+        out.push_byte('}')
+    }
+    else { out.push_str("null") }
+}
+
+fn body_of(rx: Redactor, record: std.json.DocNode) -> str {
+    let .Some(any) = record.get("body") else { return "" }
+    if any.get("stringValue") is .Some(v) { return rx.clean(v.as_str_bytes() ?? "") }
+    if any.len() == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    value_to_json(rx, any, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn resource_of(rx: Redactor, group: std.json.DocNode) -> Resource {
+    let out = Resource {}
+    let .Some(message) = group.get("resource") else { return out }
+    let .Some(pairs) = message.get("attributes") else { return out }
+    let w = AttrWriter.new()
+    put_pairs(rx, mut w, .Some(pairs))
+    out.attributes = AttrWriter.finish(move w)
+    let items = pairs.elems()
+    while items.next(pairs) is .Some(pair) {
+        let .Some(any) = pair.get("value") else { continue }
+        if any.get("stringValue") is .Some(v) { promote(mut out, text_of(pair, "key"), v.as_str_bytes() ?? "") }
+    }
+    out
+}
+
+fn trace_of(n: std.json.DocNode, mut valid: bool) -> TraceId {
+    let text = text_of(n, "traceId")
+    if text == "" { return TraceId {} }
+    if TraceId.from_hex(text) is .Some(id) { id } else { valid = false; TraceId {} }
+}
+
+fn span_of(n: std.json.DocNode, name: str, mut valid: bool) -> SpanId {
+    let text = text_of(n, name)
+    if text == "" { return SpanId {} }
+    if SpanId.from_hex(text) is .Some(id) { id } else { valid = false; SpanId {} }
+}
+
+fn log_of(rx: Redactor, n: std.json.DocNode, scope: str, d: Decoding) -> Option<Log> {
+    let valid = true
+    let trace = trace_of(n, mut valid)
+    let span = span_of(n, "spanId", mut valid)
+    if !valid { return .None }
+    let w = AttrWriter.new()
+    put_pairs(rx, mut w, n.get("attributes"))
+    put_named(rx, mut w, "event.name", text_of(n, "eventName"))
+    put_named(rx, mut w, "otel.scope.name", scope)
+    let log = Log {
+        time_ns: unsigned_of(n, "timeUnixNano")
+        observed_ns: unsigned_of(n, "observedTimeUnixNano")
+        severity: std.num.min(unsigned_of(n, "severityNumber"), 25).to_u8()
+        severity_text: text_of(n, "severityText")
+        body: body_of(rx, n)
+        trace
+        span
+        attributes: AttrWriter.finish(move w)
+    }
+    settle(mut log, d)
+    .Some(move log)
+}
+
+/// The JSON array of `n`'s `name` items, each written by `put`.
+fn list_json(n: std.json.DocNode, name: str, put: (std.json.DocNode, mut std.bytes.Bytes) -> ()) -> str {
+    let .Some(list) = n.get(name) else { return "[]" }
+    let out = std.bytes.Bytes.new()
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        next_item(mut out)
+        put(item, mut out)
+    }
+    finish_items(move out)
+}
+
+fn attributes_of(rx: Redactor, n: std.json.DocNode) -> str {
+    let w = AttrWriter.new()
+    put_pairs(rx, mut w, n.get("attributes"))
+    AttrWriter.finish(move w)
+}
+
+fn span_from(rx: Redactor, n: std.json.DocNode, scope: str) -> Option<Span> {
+    let valid = true
+    let trace = trace_of(n, mut valid)
+    let span = span_of(n, "spanId", mut valid)
+    let parent = span_of(n, "parentSpanId", mut valid)
+    if !valid || trace.is_none() || span.is_none() { return .None }
+    let status: Status = .Unset
+    let message = ""
+    if n.get("status") is .Some(s) {
+        if s.get("code") is .Some(code) { status = Status.from_code(signed_value(code)) }
+        message = rx.clean(text_of(s, "message"))
+    }
+    .Some(Span {
+        trace
+        span
+        parent
+        scope: scope.clone()
+        name: rx.clean(text_of(n, "name"))
+        kind: std.num.min(unsigned_of(n, "kind"), 5).to_u8()
+        start_ns: unsigned_of(n, "startTimeUnixNano")
+        end_ns: unsigned_of(n, "endTimeUnixNano")
+        status
+        status_message: message
+        flags: unsigned_of(n, "flags").to_u32()
+        attributes: attributes_of(rx, n)
+        events: list_json(n, "events") { e, mut out =>
+            push_event(rx, unsigned_of(e, "timeUnixNano"), text_of(e, "name"), attributes_of(rx, e), mut out)
+        }
+        links: list_json(n, "links") { l, mut out =>
+            let ignored = true
+            push_link(trace_of(l, mut ignored), span_of(l, "spanId", mut ignored), attributes_of(rx, l), mut out)
+        }
+    })
+}
+
+/// The array in `name`: `.None` when absent or null, a failure when it is something else.
+fn array_in(n: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { n } fails { BadPayload } {
+    let .Some(v) = n.get(name) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_array() { fail BadPayload { at: 0, reason: "invalid OTLP/JSON: $name is not an array" } }
+    .Some(v)
+}
+
+fn read_request(rx: Redactor, data: [u8], d: Decoding, signal: Signal) -> Batch fails { BadPayload } {
+    let doc = std.json.Doc.parse_bytes(data) catch { e => fail BadPayload { at: e.offset(), reason: "invalid JSON: ${e.format()}" } }
+    let top = doc.root()
+    if !top.is_object() { fail BadPayload { at: 0, reason: "invalid OTLP/JSON: the body is not an object" } }
+    let (in_groups, in_scopes, in_records) = match signal {
+        .Logs => ("resourceLogs", "scopeLogs", "logRecords")
+        .Traces => ("resourceSpans", "scopeSpans", "spans")
+    }
+    let batch = Batch {}
+    let .Some(groups) = array_in(top, in_groups)? else { return batch }
+    let each_group = groups.elems()
+    while each_group.next(groups) is .Some(g) {
+        let group = Group { resource: resource_of(rx, g) }
+        if group.resource.service == "" { group.resource.service = UNKNOWN_SERVICE.clone() }
+        let .Some(scopes) = array_in(g, in_scopes)? else { continue }
+        let each_scope = scopes.elems()
+        while each_scope.next(scopes) is .Some(s) {
+            let scope = if s.get("scope") is .Some(named) { text_of(named, "name") } else { "" }
+            let .Some(records) = array_in(s, in_records)? else { continue }
+            let each = records.elems()
+            while each.next(records) is .Some(r) {
+                match signal {
+                    .Logs => match move log_of(rx, r, scope, d) {
+                        .Some(log) => group.logs.push(move log)
+                        .None => batch.rejected += 1
+                    }
+                    .Traces => match move span_from(rx, r, scope) {
+                        .Some(span) => group.spans.push(move span)
+                        .None => batch.rejected += 1
+                    }
+                }
+            }
+        }
+        if group.logs.len() + group.spans.len() > 0 { batch.groups.push(move group) }
+    }
+    batch
+}
+
+/// Decodes an `ExportLogsServiceRequest` in OTLP/JSON.
+pub fn decode_logs_json(rx: Redactor, data: [u8], d: Decoding) -> Batch fails { BadPayload } { read_request(rx, data, d, .Logs)? }
+
+/// Decodes an `ExportTraceServiceRequest` in OTLP/JSON.
+pub fn decode_traces_json(rx: Redactor, data: [u8], d: Decoding) -> Batch fails { BadPayload } { read_request(rx, data, d, .Traces)? }

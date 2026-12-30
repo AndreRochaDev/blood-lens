@@ -1,0 +1,116 @@
+/// Word search with the same idea of a word as SQLite's `unicode61` tokenizer.
+///
+/// The full-text index only narrows the search; this code decides. For that to be safe, every text
+/// this code accepts must also be found by the index. So a character splits words here only if it
+/// also splits them there: it is not a letter, a number or a private-use character.
+namespace lens.core
+
+/// Words to find next to each other. The last may be only the start of a word.
+@derive(Eq, Show)
+pub struct Phrase { words: Vec<str>, prefix: bool }
+
+/// Unicode letters, numbers and private-use characters above ASCII, sorted.
+struct WordChars { ranges: Vec<regex.Chars> }
+
+fn WordChars.new() -> WordChars {
+    let ranges: Vec<regex.Chars> = []
+    for name in ["L", "N", "Co"] {
+        let found = regex.ucd.general_ranges(name)
+        for i in 0..found.len() { ranges.push(found[i]) }
+    }
+    ranges.sort_by() { (a: regex.Chars, b: regex.Chars) -> Ordering => a.lo.cmp(b.lo) }
+    WordChars { ranges: move ranges }
+}
+
+fn WordChars.has(w: WordChars, c: u32) -> bool {
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) }
+    let at = c.to_u64()
+    let lo: u64 = 0
+    let hi = w.ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        // `hi` is one past the end of a range.
+        if w.ranges[mid].hi <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo < w.ranges.len() && w.ranges[lo].lo <= at
+}
+
+fn folded(c: u32) -> u32 {
+    if c < 128 { return std.text.ascii_lower(c.to_u8()).to_u32() }
+    let .Some(valid) = std.text.Char.check(c) else { return c }
+    std.text.fold_char(valid)
+}
+
+/// Splits `text` into folded words.
+fn split_words(chars: WordChars, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if chars.has(c) { std.text.push_scalar(mut word, folded(c)); continue }
+        if word != "" { out.push(std.mem.take(mut word)) }
+    }
+    if word != "" { out.push(move word) }
+    out
+}
+
+/// Whether the phrase starts at `from`, which is the start of a word.
+fn phrase_at(chars: WordChars, text: str, from: u64, phrase: Phrase) -> bool {
+    let at = from
+    for i in 0..phrase.words.len() {
+        if i > 0 {
+            while at < text.len() {
+                let d = std.text.decode_char(text, at)
+                if chars.has(d.c) { break }
+                at += d.len
+            }
+        }
+        for want in phrase.words[i].chars() {
+            if at >= text.len() { return false }
+            let d = std.text.decode_char(text, at)
+            if folded(d.c) != want { return false }
+            at += d.len
+        }
+        if i + 1 == phrase.words.len() && phrase.prefix { return true }
+        if at < text.len() && chars.has(std.text.decode_char(text, at).c) { return false }
+    }
+    true
+}
+
+fn phrase_in(chars: WordChars, text: str, phrase: Phrase) -> bool {
+    if std.bytes.is_ascii(text) { ascii_phrase_in(chars, text, phrase) } else { any_phrase_in(chars, text, phrase) }
+}
+
+/// Most logs are plain ASCII, where a look at the first letter rules out almost every position.
+fn ascii_phrase_in(chars: WordChars, text: str, phrase: Phrase) -> bool {
+    let first = phrase.words[0].byte(0)
+    let before: u8 = ' '
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        if std.text.ascii_lower(c) == first && !std.text.is_ascii_alnum(before) && phrase_at(chars, text, at, phrase) { return true }
+        before = c
+    }
+    false
+}
+
+fn any_phrase_in(chars: WordChars, text: str, phrase: Phrase) -> bool {
+    let inside = false
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let word = chars.has(d.c)
+        if word && !inside && phrase_at(chars, text, at, phrase) { return true }
+        inside = word
+        at += d.len
+    }
+    false
+}
+
+/// The phrase as FTS5 query text, or `.None` when only a scan is sure to find every match. ASCII
+/// words need no quoting rules because they hold only letters and digits.
+fn phrase_query(phrase: Phrase) -> Option<str> {
+    for word in phrase.words { if !std.bytes.is_ascii(word) { return .None } }
+    let out = "\""
+    out.push(std.text.join(phrase.words, " "))
+    out.push(if phrase.prefix { "\" *" } else { "\"" })
+    .Some(move out)
+}

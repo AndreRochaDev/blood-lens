@@ -1,0 +1,105 @@
+namespace lens.core
+
+fn sample() -> Log {
+    Log {
+        time_ns: 1, observed_ns: 1, severity: ERROR
+        body: "Connection reset by upstream peer after 30s (ConnectTimeout) at /api/users"
+        trace: TraceId { hi: 1, lo: 2 }, span: SpanId { value: 3 }
+        attributes: "{\"http.status_code\":503,\"http.method\":\"GET\",\"retry\":true,\"port\":\"8080\",\"tags\":[\"blue\",7],\"note\":\"line one\\nline two École 价格500\"}"
+    }
+}
+
+fn hit(query: str) -> bool fails { BadQuery } { Filter.parse(query)?.matches(sample().candidate("Checkout")) }
+
+test "queries that match" {
+    for query in [
+        "", "  ", "reset", "RESET", "conn", "\"connection reset\"", "reset peer", "\"reset by up", "peer-after"
+        "/ttimeo/i", "/Con.*set/", "/api/users", "get", "503", "école", "价格500", "two"
+        "level:error", "level>=warn", "level>warn", "level<=error", "level!=info", "level<fatal", "LEVEL=error"
+        "service:checkout", "service=\"Checkout\"", "service!=cart"
+        "trace:00000000000000010000000000000002", "span:0000000000000003"
+        "@http.status_code=503", "@http.status_code>=500", "@http.status_code<504", "@http.method=get", "@retry=true"
+        "@retry", "@port>8000", "@port=8080.0", "@tags=blue", "@tags=7", "@missing!=1", "@http.method!=POST"
+        "reset AND peer", "nothing OR peer", "-nothing", "NOT nothing", "!nothing", "(nothing OR reset) peer"
+        "(reset)", "nothing peer OR reset", "reset -(nothing OR void)"
+    ] {
+        // An unclosed quote is refused, and tested below.
+        if query == "\"reset by up" { continue }
+        if !hit(query)? { std.r#test.fail_msg("should match: $query") }
+    }
+}
+
+test "queries that do not match" {
+    for query in [
+        "timeout", "eset", "\"reset connection\"", "\"connection res\"", "/Timeo/ nothing", "http.status_code"
+        "level:info", "level>error", "level<error", "level<=warn", "level!=error"
+        "service:check", "service!=checkout", "trace:00000000000000010000000000000003", "span!=0000000000000003"
+        "@http.status_code=500", "@http.status_code!=503", "@http.method=POST", "@missing", "@missing=1", "@port<8080", "@tags=red"
+        "-reset", "reset nothing", "NOT (reset OR nothing)", "\"one two\"", "500", "ecole"
+    ] {
+        if hit(query)? { std.r#test.fail_msg("should not match: $query") }
+    }
+}
+
+test "bad queries say where and why" {
+    for (query, at) in [
+        ("level:loud", 6u64), ("level:", 6), ("(a OR b", 0), ("a)", 1), ("\"open", 0), ("trace:12", 6), ("span>1", 4), ("span:0000000000000000", 5)
+        ("@", 0), ("@a>x", 0), ("/(/", 0), ("a OR", 4), ("-", 1), ("==>", 0), ("NOT", 3)
+    ] {
+        let got = try { let _ = Filter.parse(query)?; std.u64.MAX } catch { BadQuery { at, .. } => at }
+        std.r#test.assert_eq(query, got, at)
+    }
+    let deep = std.text.repeat("(", 100)
+    let refused = try { let _ = Filter.parse(deep)?; false } catch { BadQuery { .. } => true }
+    assert refused
+}
+
+test "bounds hold only what every match needs" {
+    let all = Filter.parse("level>=warn service:api trace:00000000000000010000000000000002 time \"a b\" (x OR y) -z @k=1")?.bounds()
+    assert all.severity_lo == 13 && all.severity_hi == 24
+    assert all.service == .Some("api")
+    assert all.trace == .Some(TraceId { hi: 1, lo: 2 })
+    assert all.fts == .Some("\"time\" * AND \"a b\"")
+    assert Filter.parse("a OR level:error")?.bounds() == Bounds {}
+    assert Filter.parse("-level:error -a")?.bounds() == Bounds {}
+    // The index folds accents and this filter does not, so accented words are scanned for.
+    assert Filter.parse("école")?.bounds().fts == .None
+}
+
+test "word characters agree with the Unicode categories at range edges" {
+    let chars = WordChars.new()
+    for c in [0x61u32, 0x5A, 0x30] { assert chars.has(c) }
+    // Letters é ß 价, digits ² ① ٣, and a private-use character.
+    for c in [0xE9u32, 0xDF, 0x4EF7, 0xB2, 0x2460, 0x663, 0xE000] { assert chars.has(c) }
+    // Hyphen, underscore, multiplication sign (between two letter ranges), arrow, curly quote, CJK stop.
+    for c in [0x2Du32, 0x5F, 0xD7, 0xF7, 0x2192, 0x201C, 0x3002] { assert !chars.has(c) }
+}
+
+test "index text holds every attribute value and no key" {
+    assert index_text(sample().attributes) == "503\nGET\ntrue\n8080\n[\"blue\",7]\nline one\nline two École 价格500\n"
+}
+
+test "no query traps the parser" (seed: u64, mut t: std.Tape) {
+    let out = ""
+    for _ in 0..t.pick(12) {
+        out.push(["level", "service", "@a", "trace", ":", "=", ">", "!=", "(", ")", "\"", "/", "i", " ", "OR", "AND", "NOT", "-", "é", "x", "\\", "7", "["][t.pick(23)])
+    }
+    let f = Filter.parse(out) catch { BadQuery { at, .. } => { assert at <= out.len(); return } }
+    let _ = f.matches(sample().candidate("x"))
+    let _ = f.bounds()
+}
+
+fn some_ascii(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most) { out.push(["a", "b", "A", "1", " ", "-", "_", "ab"][t.pick(8)]) }
+    out
+}
+
+test "plain ASCII text matches the same words on the fast path" (seed: u64, mut t: std.Tape) {
+    let chars = WordChars.new()
+    let words = split_words(chars, some_ascii(mut t, 6))
+    if words.is_empty() { return }
+    let phrase = Phrase { words: move words, prefix: t.bool() }
+    let text = some_ascii(mut t, 20)
+    assert ascii_phrase_in(chars, text, phrase) == any_phrase_in(chars, text, phrase)
+}

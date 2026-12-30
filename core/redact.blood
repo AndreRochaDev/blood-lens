@@ -1,0 +1,107 @@
+/// Removes credentials from telemetry before anything is stored or shown.
+namespace lens.core
+
+/// What replaces a removed value.
+pub const REDACTED: str = "[REDACTED]"
+
+/// Values that look like credentials wherever they appear.
+const TOKEN_SHAPES: str = r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abeprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}"
+
+/// `name: value` pairs with a secret name, and bearer tokens. The value is the last part.
+const NAMED_SHAPES: str = r#"(?i:(?:set-)?cookie["']?\s*[:=]\s*["']?[^\r\n"']+|(?:authorization|passwd|password|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)\\?["']?\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+)?(?:\\?"[^"\\]*|'[^']*|[^\s,;&"'}\])\\]+)|bearer\s+[A-Za-z0-9._~+/=-]{8,}|://[^/\s:@"']+:[^/\s@"']+@)"#
+
+/// Whether `key` names a credential. Looks at one path segment, ignoring case, `-` and `_`.
+pub fn is_secret_name(key: [u8]) -> bool {
+    let name = std.bytes.Bytes.with_capacity(key.len())
+    for b in key { if b != '-' && b != '_' { name.push_byte(std.text.ascii_lower(b)) } }
+    let text = name.to_str() catch { std.Malformed { .. } => return false }
+    for tail in ["password", "passwd", "passphrase", "secret", "secretkey", "token", "apikey", "accesskey", "privatekey", "authorization", "cookie", "credential", "credentials"] {
+        if text.ends_with(tail) { return true }
+    }
+    text == "pwd"
+}
+
+/// Compiled redaction rules. Build one and share it: compiling is the slow part.
+pub struct Redactor {
+    priv enabled: bool
+    priv shapes: Vec<regex.Matcher>
+}
+
+/// The default rules plus `extra` patterns, whose whole match is removed.
+pub fn Redactor.new(extra: [str]) -> Redactor fails { regex.Refused } {
+    let shapes: Vec<regex.Matcher> = []
+    let sources: Vec<str> = ["$TOKEN_SHAPES", "$NAMED_SHAPES"]
+    for pattern in extra { sources.push(pattern.clone()) }
+    for source in sources { shapes.push(regex.Matcher.compile(source, .{ budget: .Runtime })?) }
+    Redactor { enabled: true, shapes }
+}
+
+/// Keeps everything, for users who opt out.
+pub fn Redactor.off() -> Redactor { Redactor { enabled: false, shapes: [] } }
+
+pub fn Redactor.hides(r: Redactor, key: [u8]) -> bool { r.enabled && is_secret_name(key) }
+
+/// Where the secret starts inside a `NAMED_SHAPES` match, and where it ends.
+fn secret_part(hay: [u8], span: regex.Span) -> regex.Span {
+    let lo = span.lo
+    let hi = span.hi
+    if hay[lo] == ':' && hay[hi - 1] == '@' {
+        // ://user:password@
+        let at = lo + 3
+        while hay[at] != ':' { at += 1 }
+        return regex.Span { lo: at + 1, hi: hi - 1 }
+    }
+    let at = lo
+    while at < hi && hay[at] != ':' && hay[at] != '=' { at += 1 }
+    if at == hi {
+        // A bare `bearer TOKEN`.
+        at = lo + 6
+    } else {
+        at += 1
+    }
+    while at < hi && (std.text.is_ascii_space(hay[at]) || hay[at] == '"' || hay[at] == '\'' || hay[at] == '\\') { at += 1 }
+    regex.Span { lo: at, hi }
+}
+
+/// Whether the text after `bearer` is prose ("bearer authentication") and not a token.
+fn is_prose(hay: [u8], secret: regex.Span) -> bool {
+    if secret.hi - secret.lo >= 20 { return false }
+    for b in hay[secret.lo..secret.hi] { if !std.text.is_ascii_alpha(b) { return false } }
+    true
+}
+
+/// Appends `text` to `out` without its secrets.
+pub fn Redactor.push(r: Redactor, text: [u8], mut out: std.bytes.Bytes) {
+    let cuts: Vec<regex.Span> = []
+    for i in 0..r.shapes.len() {
+        let from: u64 = 0
+        while from < text.len() {
+            let .Some(found) = r.shapes[i].find_bytes_at(text, from) else { break }
+            if found.hi == found.lo { from = found.hi + 1; continue }
+            let named = i == 1
+            let secret = if named { secret_part(text, found) } else { found }
+            let bare = named && std.text.ascii_lower(text[found.lo]) == 'b'
+            if secret.lo < secret.hi && !(bare && is_prose(text, secret)) { cuts.push(secret) }
+            from = found.hi
+        }
+    }
+    if cuts.is_empty() { out.push_bytes(text); return }
+    cuts.sort_by() { (a: regex.Span, b: regex.Span) -> Ordering => a.lo.cmp(b.lo) }
+    let at: u64 = 0
+    for cut in cuts {
+        if cut.hi <= at { continue }
+        if cut.lo >= at {
+            out.push_bytes(text[at..cut.lo])
+            out.push_str(REDACTED)
+        }
+        at = cut.hi
+    }
+    out.push_bytes(text[at..text.len()])
+}
+
+/// `text` without its secrets. Invalid UTF-8 is replaced, not refused.
+pub fn Redactor.clean(r: Redactor, text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    r.push(text, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

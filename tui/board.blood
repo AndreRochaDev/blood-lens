@@ -1,0 +1,68 @@
+/// Hands what the writer stored to the live view, without ever making the writer wait.
+namespace lens.tui
+
+/// Batches the writer has stored. Their logs have consecutive IDs from `first_id`.
+pub struct News { first_id: u64, batches: Vec<lens.core.Batch> }
+
+pub shareable service Board {
+    /// Names the task that shows the news, to wake it when there are some.
+    fn attach(waker: terminal.Waker)
+    /// The next news, or nothing yet.
+    fn next() -> Option<News>
+    /// How many logs the view missed because it was too slow. They are stored all the same.
+    fn missed() -> u64
+    /// The latest message for the person watching.
+    fn message() -> str
+}
+
+struct Notes { missed: u64 = 0, message: str = "", waker: Option<terminal.Waker> = .None }
+
+fn drop_news(move news: std.sync.Channel<News>) { std.sync.Channel.release(move news) }
+
+fn new_notes() -> std.sync.Shared<std.sync.Mutex<Notes>> { std.sync.Shared.new_mutex<Notes>(Notes {}) }
+
+fn drop_notes(move notes: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move notes) }
+
+fn count_logs(batches: [lens.core.Batch]) -> u64 {
+    let n: u64 = 0
+    for b in batches { for g in b.groups { n += g.logs.len() } }
+    n
+}
+
+fn wake(notes: std.sync.Shared<std.sync.Mutex<Notes>>) needs { terminal.TermWakeSys } {
+    let waker = std.sync.Shared.with_mutex(notes, { n => n.waker })
+    // The view may have closed already. Then nobody needs waking.
+    if waker is .Some(w) { let _ = w.wake() }
+}
+
+/// Holds up to `capacity` commits.
+pub layer Board.Live(capacity: u64): Board, lens.ingest.Live needs { terminal.TermWakeSys } {
+    let news: std.sync.Channel<News> = std.sync.Channel.new(capacity)
+    defer drop_news(move news)
+    let notes: std.sync.Shared<std.sync.Mutex<Notes>> = new_notes()
+    defer drop_notes(move notes)
+
+    fn stored(first_id: u64, move batches: Vec<lens.core.Batch>) {
+        let logs = count_logs(batches)
+        if news.try_send(News { first_id, batches: move batches }) is .Err(_) {
+            std.sync.Shared.with_mutex(notes, { mut n => n.missed += logs })
+        }
+        wake(notes)
+    }
+    fn say(message: str) {
+        std.sync.Shared.with_mutex(notes, { mut n => n.message = message.clone() })
+        wake(notes)
+    }
+    fn attach(waker: terminal.Waker) { std.sync.Shared.with_mutex(notes, { mut n => n.waker = .Some(waker) }) }
+    fn next() -> Option<News> { news.try_recv().ok() }
+    fn missed() -> u64 { std.sync.Shared.with_mutex(notes, { n => n.missed }) }
+    fn message() -> str { std.sync.Shared.with_mutex(notes, { n => n.message.clone() }) }
+}
+
+/// For runs without a view.
+pub layer Board.Off: Board {
+    fn attach(_waker: terminal.Waker) {}
+    fn next() -> Option<News> { .None }
+    fn missed() -> u64 { 0 }
+    fn message() -> str { "" }
+}

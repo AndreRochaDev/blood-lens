@@ -1,0 +1,314 @@
+/// What the live view shows and how it answers keys. It knows nothing about terminals or tasks, so
+/// tests can drive it.
+namespace lens.tui
+
+/// Lines around the list: one above, two below.
+const FRAME_LINES: u64 = 3
+const WHEEL_LINES: i64 = 3
+const SERVICE_WIDTH: u64 = 16
+
+/// A search being typed, and the one to go back to. `stale` means that the text changed since the
+/// last search.
+struct Typing { input: tui.TextInputState, before: str, problem: str = "", stale: bool = false }
+
+/// Each entry of `shown` is a log that matches the search, and has its height in lines in `list`.
+/// The first `gone` of them have left memory and have no height.
+pub struct Screen {
+    priv logs: lens.store.Hot
+    priv search: str = ""
+    priv filter: lens.core.Filter
+    priv shown: Vec<u64> = []
+    priv gone: u64 = 0
+    priv list: tui.VList
+    /// Logs that show their details.
+    priv opened: Vec<u64> = []
+    /// Without a selection the view follows the newest log, unless it was scrolled away.
+    priv selected: Option<u64> = .None
+    priv typing: Option<Typing> = .None
+    /// Logs that arrived below while the view did not follow.
+    priv unseen: u64 = 0
+    priv total: u64 = 0
+    priv spans: u64 = 0
+    priv width: u64 = 80
+    priv lines: u64 = 21
+    priv service_width: u64 = 3
+    priv offset_s: i64
+    priv address: str
+    pub missed: u64 = 0
+    pub message: str = ""
+}
+
+/// `address` is where the receiver listens. `offset_s` is the local time zone. The view holds logs
+/// up to `keep_bytes`; older ones are found with `blood-lens logs`.
+pub fn Screen.new(address: str, offset_s: i64, keep_bytes: u64) -> Screen fails { lens.core.BadQuery } {
+    let s = Screen { logs: lens.store.Hot.new(keep_bytes), filter: lens.core.Filter.parse("")?, list: tui.VList.new(1024), offset_s, address: address.clone() }
+    s.follow()
+    s
+}
+
+fn Screen.follows(s: Screen) -> bool { s.list.is_following_tail() }
+
+/// The line of the list at the top of the screen. `VList.offset` lags behind while following.
+fn Screen.top_line(s: Screen) -> i64 { s.list.visible_range(s.lines.to_i64(), 0).offset_y }
+
+fn Screen.follow(mut s: Screen) {
+    s.selected = .None
+    s.unseen = 0
+    s.list.set_follow_tail(true, s.lines.to_i64())
+}
+
+/// Adds what the writer stored.
+pub fn Screen.add(mut s: Screen, move news: News) {
+    let id = news.first_id
+    for batch in move news.batches {
+        for group in move batch.groups {
+            let service = group.resource.service
+            s.spans += group.spans.len()
+            if !group.logs.is_empty() { s.service_width = std.num.min(std.num.max(s.service_width, std.text.str_width(service)), SERVICE_WIDTH) }
+            for log in move group.logs {
+                let shows = s.filter.matches(log.candidate(service))
+                if s.logs.push(id, service, move log) {
+                    s.total += 1
+                    if shows {
+                        s.shown.push(id)
+                        let _ = s.list.push(1)
+                        if !s.follows() { s.unseen += 1 }
+                    }
+                }
+                id += 1
+            }
+        }
+    }
+    s.forget()
+}
+
+/// Lets go of the logs that left memory.
+fn Screen.forget(mut s: Screen) {
+    let first = s.logs.first_id() ?? 0
+    if s.gone >= s.shown.len() || s.shown[s.gone] >= first { return }
+    while s.gone < s.shown.len() && s.shown[s.gone] < first {
+        let _ = s.list.set_height(s.gone, 0)
+        s.gone += 1
+    }
+    if !s.follows() { s.scroll_to(s.top_line()) }
+    if s.selected is .Some(id) { if id < first { s.selected = if s.gone < s.shown.len() { .Some(s.shown[s.gone]) } else { .None } } }
+    // Rebuilding costs one step per log, so wait until a quarter of them are gone.
+    if s.gone > 1024 && s.gone * 4 > s.shown.len() {
+        s.opened.retain { id => id >= first }
+        s.shown = s.shown[s.gone..].to_vec()
+        s.gone = 0
+        let offset = s.top_line()
+        let following = s.follows()
+        s.measure()
+        if following { s.list.set_follow_tail(true, s.lines.to_i64()) } else { s.scroll_to(offset) }
+    }
+}
+
+/// Fills `list` with the heights of `shown`.
+fn Screen.measure(mut s: Screen) {
+    s.list.clear()
+    for i in 0..s.shown.len() {
+        let id = s.shown[i]
+        let height = if !s.opened.is_empty() && s.opened.contains(id) { s.height_of(id) } else { 1 }
+        let _ = s.list.push(height)
+    }
+}
+
+/// Lines that an opened log takes.
+fn Screen.height_of(s: Screen, id: u64) -> i64 {
+    if s.logs.find(id) is .Some(row) { 1 + details(row, s.width, s.offset_s).len().to_i64() } else { 0 }
+}
+
+/// Scrolls without starting to follow, even at the end.
+fn Screen.scroll_to(mut s: Screen, line: i64) {
+    s.list.scroll_to(line, s.lines.to_i64())
+    s.list.set_follow_tail(false, s.lines.to_i64())
+}
+
+/// Where a log is in `shown`, or where it would be.
+fn Screen.index_of(s: Screen, id: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.shown.len()
+    while lo < hi { let mid = lo + (hi - lo) / 2; if s.shown[mid] < id { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Selects the log at `index` and scrolls just enough to show it.
+fn Screen.select(mut s: Screen, index: u64) {
+    if s.gone >= s.shown.len() { return }
+    let at = std.num.min(std.num.max(index, s.gone), s.shown.len() - 1)
+    s.selected = .Some(s.shown[at])
+    let lines = s.lines.to_i64()
+    let top = s.list.top(at)
+    let bottom = top + s.list.height(at)
+    let line = s.top_line()
+    if bottom > line + lines { line = bottom - lines }
+    if top < line { line = top }
+    s.scroll_to(line)
+    if at + 1 == s.shown.len() { s.unseen = 0 }
+}
+
+/// Moves the selection by some logs. Going down from the newest one follows again.
+fn Screen.step(mut s: Screen, down: bool) {
+    let last = s.shown.len()
+    match s.selected {
+        .None => if down { s.follow() } else { s.select(last.saturating_sub(1)) }
+        .Some(id) => {
+            let at = s.index_of(id)
+            if !down { s.select(at.saturating_sub(1)) } else if at + 1 >= last { s.follow() } else { s.select(at + 1) }
+        }
+    }
+}
+
+/// Scrolls by lines, and moves the selection only if it would leave the screen.
+fn Screen.scroll(mut s: Screen, by: i64) {
+    let lines = s.lines.to_i64()
+    s.list.scroll_by(by, lines)
+    if s.follows() && by > 0 { s.follow(); return }
+    s.list.set_follow_tail(false, lines)
+    if s.selected is .Some(id) {
+        let at = s.index_of(id)
+        let top = s.top_line()
+        if s.list.top(at) + s.list.height(at) <= top { s.selected = .Some(s.shown[s.first_on_screen()]) }
+        else if s.list.top(at) >= top + lines { s.selected = .Some(s.shown[std.num.min(s.list.seek(top + lines - 1).row, s.shown.len() - 1)]) }
+    }
+}
+
+fn Screen.first_on_screen(s: Screen) -> u64 {
+    std.num.min(std.num.max(s.list.visible_range(s.lines.to_i64(), 0).first, s.gone), s.shown.len().saturating_sub(1))
+}
+
+/// Opens or closes the details of the selected log, or of the newest one.
+fn Screen.toggle(mut s: Screen) {
+    if s.gone >= s.shown.len() { return }
+    let at = if s.selected is .Some(id) { s.index_of(id) } else { s.shown.len() - 1 }
+    let id = s.shown[at]
+    if s.opened.contains(id) {
+        s.opened.retain { other => other != id }
+        let _ = s.list.set_height(at, 1)
+    } else {
+        s.opened.push(id)
+        let _ = s.list.set_height(at, s.height_of(id))
+    }
+    s.select(at)
+}
+
+/// Shows only what matches. The selected log stays selected if it still shows.
+fn Screen.apply(mut s: Screen, search: str) fails { lens.core.BadQuery } {
+    let filter = lens.core.Filter.parse(search)?
+    s.search = search.clone()
+    s.shown = s.logs.matching(filter)
+    s.filter = move filter
+    s.gone = 0
+    s.measure()
+    if s.selected is .Some(id) {
+        let at = s.index_of(id)
+        if at < s.shown.len() && s.shown[at] == id { s.select(at); return }
+    }
+    s.follow()
+}
+
+/// Applies a search that is known to be valid.
+fn Screen.apply_valid(mut s: Screen, search: str) { s.apply(search) ?? () }
+
+fn Screen.type_key(mut s: Screen, move typing: Typing, code: u32, mods: u8, kind: u8) {
+    match typing.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+        .Submit => { s.search_typed(mut typing); if typing.problem == "" { return } }
+        .Cancel => { s.apply_valid(typing.before); return }
+        _ => typing.stale = true
+    }
+    s.typing = .Some(move typing)
+}
+
+/// Searches for the text typed so far. A search that cannot be read yet changes nothing.
+fn Screen.search_typed(mut s: Screen, mut typing: Typing) {
+    if !typing.stale { return }
+    typing.stale = false
+    typing.problem = ""
+    let text = typing.input.text()
+    if text != s.search { s.apply(text) catch { lens.core.BadQuery { reason, .. } => typing.problem = reason.clone() } }
+}
+
+/// Catches up with typing. Drawing calls this, so letters that arrive together cost one search.
+fn Screen.settle(mut s: Screen) {
+    if std.mem.take(mut s.typing) is .Some(taken) {
+        let typing = move taken
+        s.search_typed(mut typing)
+        s.typing = .Some(move typing)
+    }
+}
+
+/// Answers a key, a click or a paste. `rx` holds the pasted text.
+pub fn Screen.on_event(mut s: Screen, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            s.message = ""
+            if std.mem.take(mut s.typing) is .Some(typing) { s.type_key(move typing, code, mods, kind); return .Redraw }
+            if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+            return s.on_key(code)
+        }
+        .Paste { span } => {
+            if std.mem.take(mut s.typing) is .Some(typing) {
+                let _ = typing.input.paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+                typing.stale = true
+                s.typing = .Some(move typing)
+                return .Redraw
+            }
+        }
+        .Mouse { kind, row, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { s.scroll(0 - WHEEL_LINES); return .Redraw }
+            if kind == terminal.MOUSE_SCROLL_DOWN { s.scroll(WHEEL_LINES); return .Redraw }
+            if kind == terminal.MOUSE_PRESS && row >= 1 && row.to_u64() <= s.lines {
+                let line = s.top_line() + row.to_i64() - 1
+                if line < s.list.total_rows() { s.select(std.num.max(s.list.seek(line).row, s.gone)); return .Redraw }
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+fn Screen.on_key(mut s: Screen, code: u32) -> tui.Action {
+    let page = s.lines.to_i64() - 1
+    if code == terminal.KEY_UP || code == 'k' { s.step(false) }
+    else if code == terminal.KEY_DOWN || code == 'j' { s.step(true) }
+    else if code == terminal.KEY_PAGE_UP { s.scroll(0 - page) }
+    else if code == terminal.KEY_PAGE_DOWN { s.scroll(page) }
+    else if code == terminal.KEY_HOME || code == 'g' { s.select(0) }
+    else if code == terminal.KEY_END || code == 'G' || code == 'f' { s.follow() }
+    else if code == terminal.KEY_ENTER || code == ' ' { s.toggle() }
+    else if code == '/' { s.typing = .Some(Typing { input: tui.TextInputState.single_line().with_text(s.search.clone()), before: s.search.clone() }) }
+    else if code == 't' { s.search_trace() }
+    else if code == terminal.KEY_ESCAPE { s.apply_valid("") }
+    else if code == 'q' { return .Quit }
+    else { return .None }
+    .Redraw
+}
+
+/// Shows every log of the selected log's trace.
+fn Screen.search_trace(mut s: Screen) {
+    let .Some(id) = s.selected else { s.message = "Select a log first, with the arrow keys"; return }
+    let .Some(row) = s.logs.find(id) else { return }
+    if row.log.trace.is_none() { s.message = "This log belongs to no trace"; return }
+    s.apply_valid("trace:${row.log.trace.to_hex()}")
+}
+
+/// Takes the size of the terminal. Opened logs wrap differently in another width.
+fn Screen.resize(mut s: Screen, width: u64, height: u64) {
+    let lines = std.num.max(height.saturating_sub(FRAME_LINES), 1)
+    if width == s.width && lines == s.lines { return }
+    let rewrap = width != s.width
+    s.width = width
+    s.lines = lines
+    if rewrap {
+        for id in s.opened {
+            let at = s.index_of(id)
+            if at < s.shown.len() && s.shown[at] == id && at >= s.gone { let _ = s.list.set_height(at, s.height_of(id)) }
+        }
+    }
+    if s.follows() { s.list.set_follow_tail(true, lines.to_i64()); return }
+    s.scroll_to(s.top_line())
+    if s.selected is .Some(id) { s.select(s.index_of(id)) }
+}

@@ -1,0 +1,42 @@
+/// The bounded queue between everything that receives telemetry and the one task that stores it.
+namespace lens.ingest
+
+/// What the writer finds when it asks for work.
+pub enum Taken { Batch(lens.core.Batch), Nothing, Closed }
+
+pub shareable service Intake {
+    /// Queues a batch, or answers `false` at once when the queue is full. A receiver that can ask
+    /// its client to retry uses this.
+    fn offer(move batch: lens.core.Batch) -> bool
+    /// Queues a batch, waiting for room. A pipe uses this, which slows the program that feeds it
+    /// instead of losing lines. Answers `false` once the queue is closed.
+    fn put(move batch: lens.core.Batch) -> bool
+    /// Waits up to `wait_ns` for the next batch.
+    fn take(wait_ns: u64) -> Taken
+    /// Batches waiting now.
+    fn waiting() -> u64
+    /// Refuses new batches. The writer still gets those already queued.
+    fn close()
+}
+
+fn drop_queue(move queue: std.sync.Channel<lens.core.Batch>) { std.sync.Channel.release(move queue) }
+
+fn take_from(queue: std.sync.Channel<lens.core.Batch>, wait_ns: u64) -> Taken {
+    let got = queue.recv_timeout(wait_ns)
+    match move got {
+        .Ok(batch) => .Batch(move batch)
+        .Err(e) => match e { .Timeout => .Nothing, .Closed => .Closed }
+    }
+}
+
+/// Holds up to `capacity` batches.
+pub layer Intake.Queue(capacity: u64): Intake {
+    let queue: std.sync.Channel<lens.core.Batch> = std.sync.Channel.new(capacity)
+    defer drop_queue(move queue)
+
+    fn offer(move batch: lens.core.Batch) -> bool { queue.try_send(move batch) is .Ok(_) }
+    fn put(move batch: lens.core.Batch) -> bool { queue.send(move batch) is .Ok(_) }
+    fn take(wait_ns: u64) -> Taken { take_from(queue, wait_ns) }
+    fn waiting() -> u64 { queue.len() }
+    fn close() { queue.close() }
+}

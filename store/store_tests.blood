@@ -1,0 +1,257 @@
+namespace lens.store
+
+fn pick(mut t: std.Tape, options: [str]) -> str { options[t.pick(options.len())].clone() }
+
+/// Text chosen to expose differences between our word rules and SQLite's: accents, combining
+/// marks, circled numbers, private-use and CJK characters, and symbols glued to words.
+fn some_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(7) {
+        out.push(pick(mut t, ["time", "Timeout", "out", "x", "7", "42", "é", "École", "e\u{301}cole", "①", "\u{e000}", "价格", "→", "“", "”", "_", "-", ".", "\"", "\n", "'", "\\", "%", "ß", "İ"]))
+        if t.bool() { out.push(" ") }
+    }
+    out
+}
+
+fn some_trace(mut t: std.Tape) -> lens.core.TraceId { lens.core.TraceId { hi: 0, lo: t.pick(4) } }
+
+fn some_log(mut t: std.Tape, at: u64) -> lens.core.Log {
+    let rx = lens.core.Redactor.off()
+    let w = lens.core.AttrWriter.new()
+    for key in ["a", "b.c", "note"] {
+        if t.bool() { continue }
+        let mark = w.enter(rx, key)
+        match t.pick(4) {
+            0 => w.int(t.pick(50).to_i64())
+            1 => w.bool(t.bool())
+            2 => w.double(t.pick(9).to_f64() / 2.0)
+            _ => w.text(rx, some_text(mut t))
+        }
+        w.leave(mark)
+    }
+    lens.core.Log {
+        time_ns: at, observed_ns: at + 1, severity: t.pick(25).to_u8(), body: some_text(mut t), trace: some_trace(mut t)
+        span: lens.core.SpanId { value: t.pick(3) }, attributes: lens.core.AttrWriter.finish(move w), signature: t.pick(4)
+    }
+}
+
+fn some_batch(mut t: std.Tape, at: u64) -> lens.core.Batch {
+    let batch = lens.core.Batch {}
+    for _ in 0..=t.pick(3) {
+        let group = lens.core.Group { resource: lens.core.Resource { service: pick(mut t, ["api", "Web", "ünï"]), instance: "${t.pick(2)}" } }
+        for _ in 0..t.pick(6) { group.logs.push(some_log(mut t, at + t.pick(20))) }
+        batch.groups.push(move group)
+    }
+    batch
+}
+
+fn some_term(mut t: std.Tape) -> str {
+    let term = match t.pick(8) {
+        0 => "level${pick(mut t, [">=", "<=", "<", ">", "=", "!="])}${pick(mut t, ["trace", "info", "warn", "error", "fatal"])}"
+        1 => "service${pick(mut t, ["=", "!="])}${pick(mut t, ["API", "web", "ÜNÏ", "none"])}"
+        2 => "trace:${lens.core.TraceId { lo: 1 + t.pick(3) }.to_hex()}"
+        3 => "span:${lens.core.SpanId { value: 1 + t.pick(3) }.to_hex()}"
+        4 => "@${pick(mut t, ["a", "b.c", "note"])}${pick(mut t, ["=", "!=", ">", "<="])}${t.pick(9)}"
+        5 => pick(mut t, ["/im/", "/T.*t/", "/\\d/", "/é/i"])
+        6 => "\"${pick(mut t, ["time out", "x 7", "é x", "42"])}\""
+        _ => pick(mut t, ["t", "time", "timeout", "out", "x", "7", "4", "é", "e", "ecole", "价", "ss", "i"])
+    }
+    if t.pick(5) == 0 { "-$term" } else { term }
+}
+
+/// Starts IDs at `first`, as if everything before had been indexed and swept.
+fn skip_to(mut disk: Disk, first: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    disk.next_id = first
+    let _ = disk.db.exec("UPDATE search_index SET indexed_to=${first - 1}")?
+}
+
+test "memory and SQLite answer every query alike" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let disk = Disk.open_memory()?
+        defer Disk.close(move disk)
+        // The first rows go to one full-text index and the rest to the next.
+        skip_to(mut disk, BLOCK - t.pick(30))?
+        let hot = Hot.new(10_000_000)
+        let cut: u64 = 0
+        for n in 0..=t.pick(5) {
+            let batch = some_batch(mut t, 1000 + n * 10)
+            let id = disk.write([batch.clone()])?
+            for group in batch.groups { for log in group.logs { assert hot.push(id, group.resource.service, log.clone()); id += 1 } }
+            assert disk.next_id() == id
+            // Leave the index behind by a random amount, and sometimes delete the oldest rows.
+            for _ in 0..t.pick(4) { let _ = disk.index(1 + t.pick(30))? }
+            let oldest = oldest_log(mut disk.db)?
+            if oldest > 0 && t.pick(5) == 0 { cut = oldest + t.pick(id - oldest + 1); drop_logs(mut disk.db, oldest, cut)? }
+        }
+        for _ in 0..6 {
+            let words = ""
+            for i in 0..t.pick(4) { if i > 0 { words.push(pick(mut t, [" ", " OR ", " AND "])) }; words.push(some_term(mut t)) }
+            let q = LogQuery { filter: lens.core.Filter.parse(words)?, limit: 1000, since_ns: t.pick(3) * 1010 }
+            if t.bool() { q.before_id = BLOCK - 20 + t.pick(60) }
+            if t.bool() { q.after_id = BLOCK - 30 + t.pick(60) }
+            let expected: Vec<Row> = []
+            let limit = t.pick(12)
+            for row in hot.search(q) { if row.id >= cut && expected.len() < limit { expected.push(row.clone()) } }
+            q.limit = limit
+            let found = search_logs(mut disk.db, q)?
+            if found != expected { std.r#test.fail_msg("[$words] disk: $found memory: $expected") }
+        }
+    }
+}
+
+test "pages join up without gaps or repeats" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let disk = Disk.open_memory()?
+        defer Disk.close(move disk)
+        let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
+        for i in 0u64..1000 { group.logs.push(lens.core.Log { time_ns: i, observed_ns: i, body: if i % 3 == 0 { "tick $i" } else { "tock $i" } }) }
+        let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        let q = LogQuery { filter: lens.core.Filter.parse("tick")?, limit: 50 }
+        let seen: u64 = 0
+        let last = std.u64.MAX
+        while true {
+            let page = search_logs(mut disk.db, q)?
+            if page.is_empty() { break }
+            for row in page { assert row.id < last; last = row.id; seen += 1 }
+            q.before_id = last
+        }
+        assert seen == 334
+    }
+}
+
+test "the ring drops the oldest rows and stays within its limit" (seed: u64, mut t: std.Tape) {
+    let hot = Hot.new(6000)
+    let kept: std.VecDeque<(u64, u64)> = std.VecDeque.new()
+    let used: u64 = 0
+    for id in 1u64..200 {
+        let size = if t.pick(40) == 0 { 7000 } else { t.pick(900) }
+        let cost = ROW_BYTES + size + 2
+        assert hot.push(id, "s", lens.core.Log { time_ns: 0, observed_ns: 0, body: std.text.repeat("x", size) }) == (cost <= 6000)
+        // The model: drop from the front until the new row fits.
+        while kept.len() > 0 && used + cost > 6000 { let (_, gone) = kept.pop_front().unwrap_or((0, 0)); used -= gone }
+        if cost <= 6000 { kept.push_back((id, cost)); used += cost }
+        assert hot.len() == kept.len()
+        assert hot.bytes() == used && used <= 6000
+        assert hot.evicted() + hot.len() == id
+    }
+    let rows = hot.search(LogQuery { filter: lens.core.Filter.parse("")?, limit: 1000 })
+    assert rows.len() == kept.len()
+    let ids = hot.matching(lens.core.Filter.parse("")?)
+    assert ids.len() == kept.len()
+    if hot.first_id() is .Some(first) { assert ids[0] == first } else { assert ids.is_empty() }
+    for id in 0u64..=200 {
+        if hot.find(id) is .Some(row) { assert row.id == id && ids.contains(id) } else { assert !ids.contains(id) }
+    }
+    for row in rows { let (id, _) = kept.pop_back().unwrap_or((0, 0)); assert row.id == id }
+}
+
+fn span(trace: u64, id: u64, parent: u64, start: u64, stop: u64, name: str) -> lens.core.Span {
+    lens.core.Span { trace: lens.core.TraceId { lo: trace }, span: lens.core.SpanId { value: id }, parent: lens.core.SpanId { value: parent }, start_ns: start, end_ns: stop, name: name.clone() }
+}
+
+fn spans_of(service: str, move spans: Vec<lens.core.Span>) -> lens.core.Batch {
+    lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service: service.clone() }, spans: move spans }] }
+}
+
+test "a trace is summarised across batches, in any order, without counting resent spans" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let disk = Disk.open_memory()?
+        defer Disk.close(move disk)
+        // A log comes first, long after the spans end. It must not stretch the trace.
+        let log = lens.core.Log { time_ns: 9000, observed_ns: 9000, body: "late", severity: 17, trace: lens.core.TraceId { lo: 1 }, span: lens.core.SpanId { value: 2 } }
+        let _ = disk.write([lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service: "worker" }, logs: [move log] }] }])?
+        let failed = span(1, 2, 1, 150, 300, "db")
+        failed.status = .Error
+        let _ = disk.write([spans_of("db", [failed.clone()])])?
+        let _ = disk.write([spans_of("web", [span(1, 1, 0, 100, 400, "GET /")]), spans_of("db", [move failed])])?
+        let rows = list_traces(mut disk.db, TraceQuery {})?
+        assert rows.len() == 1
+        assert rows[0] == TraceRow { trace: lens.core.TraceId { lo: 1 }, root_name: "GET /", service: "web", start_ns: 100, duration_ns: 300, spans: 2, error_spans: 1, logs: 1, error_logs: 1 }
+        let whole = read_trace(mut disk.db, lens.core.TraceId { lo: 1 }, 10)?
+        assert whole.spans.len() == 2 && whole.logs.len() == 1
+        assert whole.spans[0].span.name == "GET /" && whole.spans[1].service == "db"
+        assert whole.logs[0].service == "worker"
+        assert list_traces(mut disk.db, TraceQuery { service: .Some("WEB"), errors_only: true, min_duration_ns: 300 })?.len() == 1
+        assert list_traces(mut disk.db, TraceQuery { service: .Some("db") })?.is_empty()
+        assert list_traces(mut disk.db, TraceQuery { min_duration_ns: 301 })?.is_empty()
+    }
+}
+
+test "errors are grouped by signature and services are counted" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let disk = Disk.open_memory()?
+        defer Disk.close(move disk)
+        let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
+        for i in 0u64..10 {
+            let body = if i % 2 == 0 { "user $i not found" } else { "disk full" }
+            group.logs.push(lens.core.Log { time_ns: 100 + i, observed_ns: 0, severity: 17, signature: lens.core.signature(body), body })
+        }
+        let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        let errors = list_errors(mut disk.db, lens.core.ERROR, 0, 10)?
+        assert errors.len() == 2
+        assert errors[0].count == 5 && errors[0].latest.log.body == "disk full" && errors[0].last_ns == 109
+        assert errors[1].count == 5 && errors[1].latest.log.body == "user 8 not found" && errors[1].first_ns == 100
+        assert list_services(mut disk.db)? == [ServiceRow { service: "api", logs: 10, error_logs: 10, spans: 0, error_spans: 0, last_ns: 109 }]
+    }
+}
+
+test "a sweep frees space, drops the oldest logs and never splits a trace" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let disk = Disk.open_memory()?
+        defer Disk.close(move disk)
+        for n in 0u64..20 {
+            let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
+            for i in 0u64..200 { group.logs.push(lens.core.Log { time_ns: n * 1000 + i, observed_ns: 0, body: "line $n $i ${std.text.repeat("pad ", 30)}" }) }
+            for i in 0u64..20 {
+                group.spans.push(span(n * 100 + i + 1, 1, 0, n * 1000 + i, n * 1000 + i + 5, "root"))
+                group.spans.push(span(n * 100 + i + 1, 2, 1, n * 1000 + i + 1, n * 1000 + i + 9, "child"))
+            }
+            let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        }
+        while disk.index(1000)? {}
+        let before = disk.used_bytes()?
+        assert !disk.sweep(before)?
+        while disk.sweep(before / 2)? {}
+        assert disk.used_bytes()? <= before / 2
+        let q = LogQuery { filter: lens.core.Filter.parse("line")?, limit: 10_000 }
+        let rows = search_logs(mut disk.db, q)?
+        assert rows.len() > 500 && rows.len() < 4000
+        assert rows[0].log.body.starts_with("line 19 199")
+        // What is left is one unbroken run of the newest rows.
+        assert rows[0].id - rows[rows.len() - 1].id + 1 == rows.len()
+        let odd = first_int(disk.db.query("SELECT count(*) FROM traces t WHERE t.spans <> (SELECT count(*) FROM spans s WHERE s.trace_id=t.trace_id)")?)
+        assert odd == 0
+        assert first_int(disk.db.query("SELECT count(*) FROM spans")?) == 2 * first_int(disk.db.query("SELECT count(*) FROM traces")?)
+    }
+}
+
+test "a file that is not ours is refused and left alone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.write_text("/notes.txt", "hello")?
+        let opened = try Disk.open("/notes.txt")
+        let refused = match move opened { .Ok(d) => { Disk.close(move d); false }, .Err(_) => true }
+        assert refused
+        assert std.sys.Fs.read_text("/notes.txt")? == "hello"
+    }
+}
+
+fn hello() -> lens.core.Batch {
+    let log = lens.core.Log { time_ns: 1, observed_ns: 1, body: "hello" }
+    lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service: "api" }, logs: [move log] }] }
+}
+
+test "after a failure the store starts over on a new connection and goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let disk = Disk.open("/logs.sqlite")?
+        defer Disk.close(move disk)
+        assert disk.write([hello()])? == 1
+        disk.stale = true
+        assert disk.write([hello()])? == 2
+        disk.stale = true
+        assert !disk.index(100)?
+        let q = LogQuery { filter: lens.core.Filter.parse("hello service=api")? }
+        assert search_logs(mut disk.db, q)?.len() == 2
+        // Both logs share the one resource that was stored before the failure.
+        assert first_int(disk.db.query("SELECT count(*) FROM resources")?) == 1
+    }
+}

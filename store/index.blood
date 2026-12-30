@@ -1,0 +1,55 @@
+/// Builds the full-text index behind the writer's back, a few thousand rows at a time.
+namespace lens.store
+
+/// The last log whose words are in the index. Every log after it must be scanned.
+fn indexed_to(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    first_int(db.query("SELECT indexed_to FROM search_index")?).to_u64()
+}
+
+fn index_rows(mut db: bsqlite.Database, block: u64, rows: bsqlite.RowSet) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts_$block USING fts5(body, attributes, content='', tokenize='unicode61')")?
+    let st = db.prepare("INSERT INTO logs_fts_$block(rowid,body,attributes) VALUES(?1,?2,?3)")?
+    let wrote = try {
+        for i in 0..rows.len() {
+            st.bind(1, .Int(int_at(rows, i, 0)))?
+            st.bind(2, text(text_at(rows, i, 1)))?
+            st.bind(3, text(lens.core.index_text(text_at(rows, i, 2))))?
+            let _ = st.step(mut db)?
+            st.reset(mut db)?
+        }
+    }
+    end(move st, mut db)?
+    wrote?
+}
+
+/// Runs `BEGIN IMMEDIATE`, then nothing or everything of what the caller did.
+fn settle<T>(mut db: bsqlite.Database, move done: Result<T, bsqlite.Error>) -> T needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move done {
+        .Ok(value) => value
+        .Err(e) => {
+            // The first error is the one worth reporting; a failed rollback leaves nothing to add.
+            if db.is_in_transaction() { match try db.exec("ROLLBACK") { .Ok(_) | .Err(_) => () } }
+            fail e
+        }
+    }
+}
+
+/// Indexes up to `max_rows` more logs. Returns whether any are left.
+pub fn Disk.index(mut d: Disk, max_rows: u64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    d.recover()?
+    try {
+        let done = indexed_to(mut d.db)?
+        if done + 1 >= d.next_id { return false }
+        let block = (done + 1) / BLOCK
+        let last = std.num.min(std.num.min(done + max_rows, (block + 1) * BLOCK - 1), d.next_id - 1)
+        let rows = d.db.query_params("SELECT id, body, attributes FROM logs WHERE id > ?1 AND id <= ?2", [ns(done), ns(last)])?
+        let _ = d.db.exec("BEGIN IMMEDIATE")?
+        let wrote = try {
+            index_rows(mut d.db, block, rows)?
+            let _ = d.db.exec("UPDATE search_index SET indexed_to=$last")?
+            let _ = d.db.exec("COMMIT")?
+        }
+        settle(mut d.db, move wrote)?
+        last + 1 < d.next_id
+    } catch { e => fail d.failed(e) }
+}

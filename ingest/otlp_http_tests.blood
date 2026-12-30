@@ -1,0 +1,86 @@
+namespace lens.ingest
+
+const PROTOBUF: str = "Content-Type: application/x-protobuf\r\n"
+const JSON: str = "Content-Type: application/json; charset=utf-8\r\n"
+const ONE_LOG: str = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"password=hunter2\"}},{\"traceId\":\"zz\"}]}]}]}"
+
+fn next() -> lens.core.Batch needs { Intake } {
+    match move Intake.take(0) { .Batch(b) => b, _ => lens.core.Batch {} }
+}
+
+test "a JSON export is queued, redacted, and reports dropped records" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.new([])?) } {
+        let r = http.call(.Post, "/v1/logs", JSON, ONE_LOG)
+        assert r.status == 200 && r.content_type == "application/json"
+        assert std.bytes.eq(r.body.as_bytes(), "{\"partialSuccess\":{\"rejectedLogRecords\":\"1\",\"errorMessage\":\"records with an invalid trace or span ID were dropped\"}}")
+        let batch = next()
+        assert batch.groups[0].resource.service == "api"
+        assert batch.groups[0].logs[0].body == "password=[REDACTED]"
+    }
+}
+
+test "a full queue answers 503 and asks for a retry, and nothing is half stored" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(1), App.Otlp(lens.core.Redactor.off()) } {
+        assert http.call(.Post, "/v1/logs", JSON, ONE_LOG).status == 200
+        let busy = http.call(.Post, "/v1/logs", JSON, ONE_LOG)
+        assert busy.status == 503
+        assert busy.header("Retry-After") == .Some("1")
+        assert Intake.waiting() == 1
+        let _ = next()
+        assert http.call(.Post, "/v1/logs", JSON, ONE_LOG).status == 200
+    }
+}
+
+test "requests that cannot be read are refused with the right status" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.off()) } {
+        assert http.call(.Post, "/v1/logs", JSON, "{").status == 400
+        assert http.call(.Post, "/v1/logs", PROTOBUF, "{").status == 400
+        assert http.call(.Post, "/v1/logs", "", "{}").status == 415
+        assert http.call(.Post, "/v1/logs", "${JSON}Content-Encoding: br\r\n", "{}").status == 415
+        assert http.call(.Post, "/v1/logs", "${JSON}Content-Encoding: gzip\r\n", "{}").status == 400
+        assert http.call(.Post, "/v1/logs", "${JSON}Content-Encoding: zstd\r\n", "{}").status == 400
+        assert http.call(.Get, "/v1/logs").status == 405
+        assert http.call(.Get, "/nowhere").status == 404
+        assert http.call(.Get, "/health").status == 200
+        assert http.call(.Post, "/v1/logs", JSON, "{}").status == 200
+        assert Intake.waiting() == 0
+    }
+}
+
+test "metrics are counted and refused, so exporters know they were dropped" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.off()) } {
+        let body = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"a\",\"sum\":{\"dataPoints\":[{},{}]}},{\"name\":\"b\",\"gauge\":{\"dataPoints\":[{}]}}]}]}]}"
+        let r = http.call(.Post, "/v1/metrics", JSON, body)
+        assert r.status == 200
+        assert std.bytes.eq(r.body.as_bytes(), "{\"partialSuccess\":{\"rejectedDataPoints\":\"3\",\"errorMessage\":\"blood-lens does not store metrics yet\"}}")
+        assert Intake.waiting() == 0
+    }
+}
+
+test "pages on this machine may send telemetry and pages on the web may not" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.off()) } {
+        let local = http.call(.Post, "/v1/logs", "${JSON}Origin: http://localhost:3000\r\n", ONE_LOG)
+        assert local.status == 200 && local.header("Access-Control-Allow-Origin") == .Some("http://localhost:3000")
+        let ask = http.call(.Options, "/v1/logs", "Origin: http://127.0.0.1:5173\r\nAccess-Control-Request-Method: POST\r\n")
+        assert ask.status == 204 && ask.header("Access-Control-Allow-Headers") is .Some(_)
+        for origin in ["https://evil.example", "http://localhost.evil.example", "http://localhostx", "null"] {
+            assert http.call(.Post, "/v1/logs", "${JSON}Origin: $origin\r\n", ONE_LOG).status == 403
+        }
+        assert Intake.waiting() == 1
+    }
+}
+
+test "a real HTTP client can export bytes that are not text" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(8), App.Otlp(lens.core.Redactor.off()), http.Call.Loopback } {
+        // One log with nothing but a time.
+        let payload: Vec<u8> = [0x0A, 0x0D, 0x12, 0x0B, 0x12, 0x09, 0x09, 0xFF, 0x80, 0, 0, 0, 0, 0, 0]
+        for _ in 0..3 {
+            let request = http.ClientRequest.post("http://127.0.0.1:4318/v1/logs").with_header("Content-Type", "application/x-protobuf")?.with_bytes_body(payload.clone())
+            let r = http.Call.execute(request)?
+            assert r.status == 200 && r.header("content-type") == .Some("application/x-protobuf") && r.body.is_empty()
+        }
+        assert Intake.waiting() == 3
+        assert next().groups[0].logs[0].time_ns == 0x80FF
+        assert http.Call.execute(http.ClientRequest.get("http://127.0.0.1:4318/health"))?.status == 200
+    }
+}

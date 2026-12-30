@@ -1,0 +1,110 @@
+namespace lens.core
+
+const AT: Decoding = Decoding { received_ns: 777 }
+
+fn rules() -> Redactor fails { regex.Refused } { Redactor.new([])? }
+
+fn log_record(trace: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.fixed64(1, 1_700_000_000_000_000_001)
+    w.enum_i32(2, 17)
+    w.string(3, "ERROR")
+    w.message(5, fixtures.any_text("card 4411 declined, password=hunter2"))
+    w.message(6, fixtures.pair("http.status_code", fixtures.any_int(500)))
+    w.message(6, fixtures.pair("authorization", fixtures.any_text("Bearer abc")))
+    w.message(6, fixtures.pair("user", fixtures.any_list(6, [
+        fixtures.pair("id", fixtures.any_int(7))
+        fixtures.pair("api_key", fixtures.any_text("k"))
+    ])))
+    w.message(6, fixtures.pair("tags", fixtures.any_list(5, [fixtures.any_text("a"), fixtures.any_int(2)])))
+    w.bytes(9, trace)
+    w.bytes(10, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8])
+    w.finish()
+}
+
+test "a Protobuf log keeps its fields, flattens nesting and loses its secrets" {
+    let trace = TraceId { hi: 1, lo: 2 }
+    let batch = decode_logs(rules()?, fixtures.request("checkout", "app.pay", [log_record(trace.to_bytes())]), AT)?
+    assert batch.rejected == 0
+    assert batch.groups.len() == 1
+    assert batch.groups[0].resource.service == "checkout"
+    assert batch.groups[0].resource.attributes == "{\"service.name\":\"checkout\",\"host.name\":\"laptop\"}"
+    let log = batch.groups[0].logs[0]
+    assert log.time_ns == 1_700_000_000_000_000_001
+    assert log.observed_ns == 777
+    assert log.severity == 17
+    assert log.body == "card 4411 declined, password=[REDACTED]"
+    assert log.trace == trace
+    assert log.span == SpanId { value: 9 }
+    assert log.signature != 0
+    assert log.attributes == "{\"http.status_code\":500,\"authorization\":\"[REDACTED]\",\"user.id\":7,\"user.api_key\":\"[REDACTED]\",\"tags\":[\"a\",2],\"otel.scope.name\":\"app.pay\"}"
+}
+
+test "a log with a malformed trace ID is counted and dropped, and its neighbours are kept" {
+    let good = log_record(TraceId { hi: 1, lo: 2 }.to_bytes())
+    let batch = decode_logs(rules()?, fixtures.request("a", "", [log_record([1u8, 2u8, 3u8]), good]), AT)?
+    assert batch.rejected == 1
+    assert batch.len() == 1
+}
+
+test "a Protobuf span keeps its links, events and status" {
+    let event = proto.Writer.new()
+    event.fixed64(1, 5)
+    event.string(2, "exception")
+    event.message(3, fixtures.pair("exception.type", fixtures.any_text("IOError")))
+    let link = proto.Writer.new()
+    link.bytes(1, TraceId { hi: 3, lo: 4 }.to_bytes())
+    link.bytes(2, SpanId { value: 5 }.to_bytes())
+    let status = proto.Writer.new()
+    status.string(2, "boom")
+    status.enum_i32(3, 2)
+    let w = proto.Writer.new()
+    w.bytes(1, TraceId { hi: 1, lo: 2 }.to_bytes())
+    w.bytes(2, SpanId { value: 6 }.to_bytes())
+    w.bytes(4, SpanId { value: 7 }.to_bytes())
+    w.string(5, "GET /cart")
+    w.enum_i32(6, 2)
+    w.fixed64(7, 100)
+    w.fixed64(8, 350)
+    w.message(11, event.finish())
+    w.message(13, link.finish())
+    w.message(15, status.finish())
+    let batch = decode_traces(rules()?, fixtures.request("web", "http", [w.finish()]), AT)?
+    let span = batch.groups[0].spans[0]
+    assert span.parent == SpanId { value: 7 }
+    assert span.scope == "http"
+    assert span.kind == 2
+    assert span.duration_ns() == 250
+    assert span.status == .Error
+    assert span.status_message == "boom"
+    assert span.events == "[{\"time_ns\":\"5\",\"name\":\"exception\",\"attributes\":{\"exception.type\":\"IOError\"}}]"
+    assert span.links == "[{\"trace_id\":\"00000000000000030000000000000004\",\"span_id\":\"0000000000000005\",\"attributes\":{}}]"
+}
+
+test "a span without IDs is rejected" {
+    let w = proto.Writer.new()
+    w.string(5, "orphan")
+    let batch = decode_traces(rules()?, fixtures.request("web", "", [w.finish()]), AT)?
+    assert batch.rejected == 1 && batch.len() == 0
+}
+
+test "damaged payloads fail or decode, and never trap" (seed: u64, mut t: std.Tape) {
+    let rx = Redactor.off()
+    let data = fixtures.request("checkout", "app", [log_record(TraceId { hi: 1, lo: 2 }.to_bytes())])
+    for _ in 0..=t.pick(4) {
+        let at = t.pick(data.len())
+        data[at] = t.pick(256).to_u8()
+    }
+    data.truncate(t.uint_span(0, data.len()))
+    let logs = decode_logs(rx, data, AT) catch { BadPayload { .. } => Batch {} }
+    let spans = decode_traces(rx, data, AT) catch { BadPayload { .. } => Batch {} }
+    for g in logs.groups { for log in g.logs { let _ = std.json.Doc.parse(log.attributes)? } }
+    for g in spans.groups { for span in g.spans { let _ = std.json.Doc.parse(span.events)? } }
+}
+
+test "error signatures ignore numbers, IDs, quoted text and case" {
+    let base = signature("user 17 not found: \"ann\"")
+    assert signature("User 98 not found: \"bob\"\n  at line 4") == base
+    assert signature("user 17 not allowed") != base
+    assert signature("req 4f2a-99 failed") == signature("req 77 failed")
+}

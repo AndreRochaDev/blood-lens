@@ -1,0 +1,115 @@
+/// The single task that stores telemetry. Nothing else writes to the database.
+namespace lens.ingest
+
+/// Commit once this many records are waiting, or after `COMMIT_NS`, whichever is first.
+const COMMIT_ROWS: u64 = 4000
+const COMMIT_NS: u64 = 150_000_000
+/// How many rows one indexing step covers. New batches wait for at most one step.
+const INDEX_ROWS: u64 = 4096
+const IDLE_NS: u64 = 1_000_000_000
+
+/// Where the writer puts telemetry.
+pub service Storage {
+    /// Stores all batches or none, and returns the ID of the first log.
+    fn write(batches: [lens.core.Batch]) -> u64 fails { lens.store.StoreError }
+    /// Deletes one step of old telemetry if there is too much. Returns whether it did.
+    fn sweep() -> bool fails { lens.store.StoreError }
+    /// Indexes one step of new logs. Returns whether any are left.
+    fn index() -> bool fails { lens.store.StoreError }
+}
+
+fn open_disk(path: str) -> std.sync.Shared<std.sync.Mutex<lens.store.Disk>> needs { std.sys.Fs, std.sys.Random } fails { lens.store.StoreError } {
+    std.sync.Shared.new_mutex<lens.store.Disk>(lens.store.Disk.open(path)?)
+}
+
+fn close_disk(move disk: std.sync.Shared<std.sync.Mutex<lens.store.Disk>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move disk) { move d => lens.store.Disk.close(move d) }
+}
+
+/// A database file that is kept under `max_bytes`.
+pub layer Storage.File(path: str, max_bytes: u64): Storage needs { std.sys.Fs, std.sys.Random } fails { lens.store.StoreError } {
+    let disk: std.sync.Shared<std.sync.Mutex<lens.store.Disk>> = open_disk(path)?
+    defer close_disk(move disk)
+
+    fn write(batches: [lens.core.Batch]) -> u64 fails { lens.store.StoreError } { std.sync.Shared.with_mutex(disk, { mut d => d.write(batches)? }) }
+    fn sweep() -> bool fails { lens.store.StoreError } { std.sync.Shared.with_mutex(disk, { mut d => d.sweep(max_bytes)? }) }
+    fn index() -> bool fails { lens.store.StoreError } { std.sync.Shared.with_mutex(disk, { mut d => d.index(INDEX_ROWS)? }) }
+}
+
+/// Follows what the program does, for live views.
+pub shareable service Live {
+    /// The batches were stored. Their logs have consecutive IDs from `first_id`.
+    fn stored(first_id: u64, move batches: Vec<lens.core.Batch>)
+    /// Tells the person running the program something they should know, such as a full disk.
+    fn say(message: str)
+}
+
+/// No live view: messages go to standard error.
+pub layer Live.None: Live needs { std.sys.Stdio } {
+    fn stored(_first_id: u64, move batches: Vec<lens.core.Batch>) { let _ = move batches }
+    fn say(message: str) { std.sys.Stdio.eprintln("blood-lens: $message") }
+}
+
+/// What the writer still has to do besides storing new batches.
+@derive(Copy)
+struct Chores { index: bool = true, sweep: bool = true, lost: u64 = 0 }
+
+fn commit(move batches: Vec<lens.core.Batch>, records: u64, mut todo: Chores) needs { Live, Storage } {
+    match try Storage.write(batches) {
+        .Ok(first) => {
+            todo.index = true
+            todo.sweep = true
+            if todo.lost > 0 { Live.say("storing again, ${todo.lost} records were lost"); todo.lost = 0 }
+            Live.stored(first, move batches)
+        }
+        .Err(e) => {
+            // Say so once, not for every batch while the disk is full.
+            if todo.lost == 0 { Live.say("cannot store telemetry: ${e.reason}") }
+            todo.lost += records
+        }
+    }
+}
+
+/// One step of upkeep.
+fn upkeep(mut todo: Chores) needs { Live, Storage } {
+    let step = try {
+        if todo.sweep { todo.sweep = Storage.sweep()? }
+        else if todo.index { todo.index = Storage.index()? }
+    }
+    if step is .Err(e) {
+        // Try again after the next batch. Searches scan what is not indexed, so nothing is hidden.
+        todo.sweep = false
+        todo.index = false
+        Live.say("database upkeep failed: ${e.reason}")
+    }
+}
+
+/// Stores batches until the intake is closed and empty.
+pub fn run_writer() needs { Intake, Live, Storage, std.sys.Clock } {
+    let todo = Chores {}
+    let pending: Vec<lens.core.Batch> = []
+    let records: u64 = 0
+    let due: u64 = 0
+    let open = true
+    while open || !pending.is_empty() {
+        let now = std.sys.Clock.now()
+        let wait = if !pending.is_empty() { due.saturating_sub(now) } else if todo.sweep || todo.index { 0 } else { IDLE_NS }
+        match move Intake.take(wait) {
+            .Batch(batch) => {
+                if pending.is_empty() { due = now + COMMIT_NS }
+                records += batch.len()
+                pending.push(move batch)
+            }
+            .Nothing => ()
+            .Closed => open = false
+        }
+        if !pending.is_empty() && (!open || records >= COMMIT_ROWS || std.sys.Clock.now() >= due) {
+            commit(std.mem.replace(mut pending, []), records, mut todo)
+            records = 0
+            // A flood must not outgrow the limit, so make room even while batches wait.
+            if todo.sweep { upkeep(mut todo) }
+        } else if pending.is_empty() && open && Intake.waiting() == 0 && (todo.sweep || todo.index) {
+            upkeep(mut todo)
+        }
+    }
+}

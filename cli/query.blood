@@ -1,0 +1,144 @@
+/// The commands that search what is stored. They open the database read-only, so they work beside a
+/// running `blood-lens` and cannot slow it down or change anything.
+namespace lens.cli
+
+/// A message for the person at the terminal, and the end of the command.
+struct Stop { message: str }
+
+/// Turns `90s`, `15m`, `2h` or `7d` into the moment that long ago.
+fn since_ns(age: Option<str>, now_ns: u64) -> u64 fails { Stop } {
+    let .Some(text) = age else { return 0 }
+    let bad = "--since takes a number and a unit, such as 30s, 15m, 2h or 7d"
+    if text.len() < 2 { fail Stop { message: bad } }
+    let unit: u64 = match text.byte(text.len() - 1) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86_400, _ => fail Stop { message: bad } }
+    let digits = text[..text.len() - 1].clone()
+    let n = std.num.parse_u64(digits) catch { _ => fail Stop { message: bad } }
+    now_ns.saturating_sub(n.saturating_mul(unit).saturating_mul(1_000_000_000))
+}
+
+fn look_now() -> Look needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    Look {
+        color: std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None
+        offset_s: std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    }
+}
+
+fn today(look: Look) -> std.time.Date needs { std.sys.Clock } { std.time.at_offset(std.sys.Clock.wall(), look.offset_s).date }
+
+/// Opens the file from `--db`, or that of the `blood-lens` running on `--port`.
+fn open_reader(from: Where) -> lens.store.Reader needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Stop } {
+    let live = if from.db is .None { live_path(from.port) } else { "" }
+    let path = from.db ?? live
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail Stop { message: if from.db is .Some { "there is no file $path" } else { "blood-lens is not running on port ${from.port}. Start it, or name a file with --db" } }
+    }
+    lens.store.Reader.open(path) catch { lens.store.StoreError { reason } => fail Stop { message: "cannot read $path: $reason" } }
+}
+
+/// Prints, and answers `false` once nobody reads any more, as with `| head`.
+fn print(text: str) -> bool needs { std.sys.Stdio } { std.sys.Stdio.write_out_or_broken_pipe(text) ?? false }
+
+fn failed(e: lens.store.StoreError) -> Stop { Stop { message: "cannot search: ${e.reason}" } }
+
+fn parse_search(words: [str]) -> lens.core.Filter fails { Stop } {
+    let text = ""
+    for w in words { if text != "" { text.push(" ") }; text.push(w) }
+    lens.core.Filter.parse(text) catch {
+        lens.core.BadQuery { at, reason } => fail Stop { message: "cannot read the search: $reason\n  $text\n  ${std.text.repeat(" ", std.text.char_count(text[..std.num.min(at, text.len())]))}^" }
+    }
+}
+
+const POLL_MS: i64 = 250
+
+fn logs(a: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let q = lens.store.LogQuery { filter: parse_search(a.search)?, limit: a.limit, since_ns: since_ns(a.since, std.sys.Clock.wall().ns.to_u64())? }
+    let look = look_now()
+    let r = open_reader(a.from)?
+    defer lens.store.Reader.close(move r)
+    while true {
+        let rows = r.search(q) catch { e => fail failed(e) }
+        let day = today(look)
+        let out = ""
+        // The search answers newest first; a terminal reads downwards.
+        for i in 0..rows.len() {
+            let row = rows[rows.len() - 1 - i]
+            if a.json.on { put_log_json(mut out, row) } else { put_log(mut out, look, row, day) }
+        }
+        if out != "" && !print(out) { return }
+        if !a.follow.on { return }
+        if !rows.is_empty() { q.after_id = rows[0].id }
+        q.limit = 10_000
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+fn traces(a: TracesArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let look = look_now()
+    let q = lens.store.TraceQuery {
+        service: a.service.clone(), min_duration_ns: a.min_ms.saturating_mul(1_000_000), errors_only: a.errors.on
+        since_ns: since_ns(a.since, std.sys.Clock.wall().ns.to_u64())?, limit: a.limit
+    }
+    let r = open_reader(a.from)?
+    defer lens.store.Reader.close(move r)
+    let rows = r.traces(q) catch { e => fail failed(e) }
+    let t = Table { rows: [["TRACE", "START", "TOOK", "SPANS", "LOGS", "ERRORS", "SERVICE", "NAME"]] }
+    let day = today(look)
+    for i in 0..rows.len() {
+        let row = rows[rows.len() - 1 - i]
+        let start = ""
+        put_time(mut start, Look { color: false, ..look }, row.start_ns, day)
+        t.rows.push([row.trace.to_hex(), move start, duration(row.duration_ns), "${row.spans}", "${row.logs}", "${row.error_spans + row.error_logs}", plain(row.service), if row.root_name == "" { "(root span not received)" } else { plain(row.root_name) }])
+    }
+    let out = ""
+    put_table(mut out, look, t)
+    let _ = print(out)
+}
+
+fn trace(a: TraceArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let .Some(id) = lens.core.TraceId.from_hex(a.id) else { fail Stop { message: "a trace ID is 32 hex digits; `blood-lens traces` lists them" } }
+    let look = look_now()
+    let r = open_reader(a.from)?
+    defer lens.store.Reader.close(move r)
+    let t = r.trace(id, 1000) catch { e => fail failed(e) }
+    if t.spans.is_empty() && t.logs.is_empty() { fail Stop { message: "there is no trace ${id.to_hex()}" } }
+    let out = ""
+    put_trace(mut out, look, t, today(look))
+    let _ = print(out)
+}
+
+fn services(from: Where) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let look = look_now()
+    let r = open_reader(from)?
+    defer lens.store.Reader.close(move r)
+    let rows = r.services() catch { e => fail failed(e) }
+    let t = Table { rows: [["SERVICE", "LOGS", "ERRORS", "SPANS", "FAILED", "LAST SEEN"]] }
+    let day = today(look)
+    for row in rows {
+        let seen = ""
+        put_time(mut seen, Look { color: false, ..look }, row.last_ns, day)
+        t.rows.push([plain(row.service), "${row.logs}", "${row.error_logs}", "${row.spans}", "${row.error_spans}", move seen])
+    }
+    let out = ""
+    put_table(mut out, look, t)
+    let _ = print(out)
+}
+
+fn errors(a: ErrorsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let look = look_now()
+    let r = open_reader(a.from)?
+    defer lens.store.Reader.close(move r)
+    let floor = if a.warnings.on { lens.core.WARN } else { lens.core.ERROR }
+    let since = since_ns(a.since, std.sys.Clock.wall().ns.to_u64())?
+    let rows = r.errors(floor, since, a.limit) catch { e => fail failed(e) }
+    let day = today(look)
+    let out = ""
+    for i in 0..rows.len() {
+        let row = rows[rows.len() - 1 - i]
+        paint(mut out, look, "1", "${row.count}×")
+        out.push(" since ")
+        put_time(mut out, look, row.first_ns, day)
+        out.push(", latest:\n  ")
+        put_log(mut out, look, row.latest, day)
+    }
+    let _ = print(out)
+}

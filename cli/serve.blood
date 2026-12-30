@@ -1,0 +1,236 @@
+/// Collects telemetry: the receiver, the reader of piped or wrapped output, and the writer, until
+/// Ctrl-C or the end of the wrapped command.
+namespace lens.cli
+
+const QUEUED_BATCHES: u64 = 128
+/// Commits that may wait for the view. The writer never waits for it.
+const QUEUED_COMMITS: u64 = 16
+/// How long the program we collect from may take to end after the first Ctrl-C.
+const WRAP_GRACE_MS: u64 = 10_000
+const PIPE_GRACE_MS: u64 = 2000
+
+/// The directory for databases that live as long as one run. Only this user can read it.
+fn live_dir() -> str needs { std.sys.Env } {
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? "/tmp"}/.cache"
+    "$cache/blood-lens"
+}
+
+/// Where the `blood-lens` on `port` keeps its telemetry, unless it was given a file.
+fn live_path(port: u16) -> str needs { std.sys.Env } { "${live_dir()}/live-$port.sqlite" }
+
+fn remove_database(path: str) needs { std.sys.Fs } {
+    for suffix in ["", "-wal", "-shm", "-journal"] { std.sys.Fs.remove("$path$suffix") ?? () }
+}
+
+/// Makes the directory private and removes what a crashed run left there. The caller holds the
+/// port, so no other run uses the file.
+fn prepare_live(path: str) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let dir = live_dir()
+    let parent = dir[..dir.len() - "/blood-lens".len()].clone()
+    let made = try { std.sys.Fs.make_dir_all(parent)?; std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    if made is .Err(e) { if !(e.kind is .Exists) { fail Stop { message: "cannot create $dir: ${std.text.show(e.kind)}" } } }
+    remove_database(path)
+}
+
+fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Stop } {
+    http.listen(port) catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: match kind {
+            .Other { code } => if code == std.os.EADDRINUSE { "port $port is in use, maybe by another blood-lens. Choose another with --port" } else { "cannot listen on port $port (error $code)" }
+            _ => "cannot listen on port $port: ${std.text.show(kind)}"
+        } }
+    }
+}
+
+fn redactor(a: ServeArgs) -> lens.core.Redactor fails { Stop } {
+    if a.no_redact.on {
+        if !a.redact.is_empty() { fail Stop { message: "--redact and --no-redact exclude each other" } }
+        return lens.core.Redactor.off()
+    }
+    lens.core.Redactor.new(a.redact) catch { e => fail Stop { message: "cannot use a --redact pattern: ${std.text.show(e)}" } }
+}
+
+fn exit_code(e: std.sys.Exit) -> u8 { match e { .Code { code } => code, .Signal { number } => 128 + std.num.min(number, 127), .Unknown => 1 } }
+
+/// What feeds the intake besides the receiver.
+enum Source { None, Pipe { service: str }, Command { service: str, words: Vec<str> } }
+
+fn source_of(a: ServeArgs) -> Source needs { std.sys.Stdio } fails { Stop } {
+    if a.wrap is .Some(name) {
+        if a.command.is_empty() { fail Stop { message: "--wrap needs a command, as in: blood-lens --wrap $name -- my-app --flag" } }
+        return .Command { service: name.clone(), words: a.command.clone() }
+    }
+    if !a.command.is_empty() { fail Stop { message: "unknown command ${a.command[0]}. To run a program, use: blood-lens --wrap NAME -- ${a.command[0]}" } }
+    if std.sys.Stdio.is_tty(0) { return .None }
+    .Pipe { service: a.service.clone() ?? "stdin" }
+}
+
+/// What one run needs, whether or not it has a view.
+struct Run { args: ServeArgs, rx: lens.core.Redactor, from: Source, path: str }
+
+/// Reads the source to its end and returns the exit code that it stands for. A view needs the
+/// screen and the keys for itself.
+fn feed(r: Run, link: Link) -> u8 needs { lens.ingest.Intake, lens.ingest.Live, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let view = r.args.tui.on
+    let echo = !r.args.quiet.on && !view
+    let ended = try {
+        match r.from {
+            .None => 0u8
+            .Pipe { service } => { lens.ingest.read_stdin(r.rx, service, echo)?; 0u8 }
+            .Command { service, words } => {
+                let code = exit_code(lens.ingest.run_wrapped(r.rx, lens.ingest.Wrapped { service: service.clone(), program: words[0].clone(), args: words[1..].to_vec(), echo, keys: !view }, link.pid)?)
+                if view { lens.ingest.Live.say("$service ended with exit code $code") }
+                code
+            }
+        }
+    }
+    defer link.source_ended.store(true, .Release)
+    match ended {
+        .Ok(code) => code
+        .Err(e) => {
+            lens.ingest.Live.say("cannot read from ${if e.path == "" { "the command" } else { e.path }}: ${std.text.show(e.kind)}")
+            // 127 is what a shell answers for a command it cannot find.
+            if e.kind is .NotFound { 127 } else { 1 }
+        }
+    }
+}
+
+/// Decides, a few times a second, whether the receiver should go on.
+@derive(Copy)
+struct Watch { wrapped: bool, view: bool, asked_ms: Option<u64> = .None }
+
+/// The program we collect from got the same Ctrl-C, and its last words are worth waiting for. A
+/// second signal, or too long a wait, ends everything. With a view it is the person who ends it.
+fn next_step(mut w: Watch, asked: bool, source_ended: bool, now_ms: u64) -> http.TickAction {
+    if w.wrapped && source_ended && !w.view { return .Stop }
+    if w.asked_ms is .Some(at) {
+        let grace = if w.wrapped { WRAP_GRACE_MS } else { PIPE_GRACE_MS }
+        return if source_ended || asked || now_ms.saturating_sub(at) > grace { .Stop } else { .Continue }
+    }
+    if !asked { return .Continue }
+    // The program at the other end of a pipe does not know that the view was closed.
+    if source_ended || (w.view && !w.wrapped) { return .Stop }
+    w.asked_ms = .Some(now_ms)
+    .Continue
+}
+
+/// What the tasks of one run tell each other.
+struct Link {
+    /// The wrapped command, once it runs.
+    pid: std.sync.Atomic<u32>
+    source_ended: std.sync.Atomic<bool>
+    /// How often the person or the system asked to stop.
+    asked: std.sync.Atomic<u32>
+    /// The signal that a wrapped command still has to be told about, or 0.
+    pass: std.sync.Atomic<i32>
+}
+
+fn Link.new() -> Link {
+    Link { pid: std.sync.Atomic.new(0u32), source_ended: std.sync.Atomic.new(false), asked: std.sync.Atomic.new(0u32), pass: std.sync.Atomic.new(0i32) }
+}
+
+fn Link.ask(l: Link, pass: i32) { l.pass.store(pass, .Relaxed); let _ = l.asked.fetch_add(1, .Release) }
+
+/// Receives and stores until it is time to stop, then stores what is still queued.
+fn receive(r: Run, listener: std.os.Fd, link: Link) needs {
+    lens.ingest.Intake, lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, lens.store.StoreError } {
+    let watch = Watch { wrapped: r.args.wrap is .Some, view: r.args.tui.on }
+    let heard: u32 = 0
+    let options = http.ServeOptions { config: http.Config { max_body: lens.ingest.MAX_BODY }, tick_ms: .Some(100), drain_ms: 1000 }
+    provide { lens.ingest.Storage.File(r.path, r.args.db_max_size.saturating_mul(1_000_000)), lens.ingest.App.Otlp(r.rx) } {
+        if !r.args.tui.on { std.sys.Stdio.eprintln("blood-lens: receiving OpenTelemetry on http://127.0.0.1:${r.args.port}. Search with `blood-lens logs`, stop with Ctrl-C") }
+        scope {
+            let writer = fork { lens.ingest.run_writer() }
+            defer { lens.ingest.Intake.close(); std.tasks.Task.join_ok(move writer) }
+            http.serve_on(listener, options, { now_ms =>
+                let count = link.asked.load(.Acquire)
+                let asked = count != heard
+                heard = count
+                let ended = link.source_ended.load(.Acquire)
+                let pass = link.pass.load(.Relaxed)
+                let to = link.pid.load(.Acquire)
+                if asked && pass != 0 && to != 0 && !ended { std.sys.Process.kill(to.to_u64(), pass) ?? () }
+                next_step(mut watch, asked, ended, now_ms)
+            })?
+        }
+    }
+}
+
+/// Receives to the end, and says what went wrong, if anything did.
+fn receive_all(r: Run, listener: std.os.Fd, link: Link) -> str needs {
+    lens.ingest.Intake, lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+} {
+    let why = ""
+    receive(r, listener, link) catch {
+        std.sys.IoError { kind, .. } => why = "the receiver failed: ${std.text.show(kind)}"
+        lens.store.StoreError { reason } => why = "cannot use ${r.path}: $reason"
+        e => why = "the receiver cannot start: ${std.text.show(e)}"
+    }
+    if r.args.db is .None { remove_database(r.path) }
+    why
+}
+
+/// Waits a while for a signal and passes it on to the receiver. Ctrl-C reaches a wrapped command
+/// by itself.
+fn hear_signal(signals: std.sys.SignalWatcher, link: Link, wait_ns: u64) needs { std.sys.Signals } {
+    if (std.sys.Signals.wait(signals, .Some(wait_ns)) ?? .None) is .Some(s) { link.ask(if s == .Term { 15 } else { 0 }) }
+}
+
+/// Runs everything to its end and returns the exit code. Signals and the terminal belong to this
+/// task, which must be the first one.
+fn collect(r: Run, listener: std.os.Fd, signals: std.sys.SignalWatcher) -> u8 needs {
+    lens.ingest.Live, lens.tui.Board, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    let link = Link.new()
+    provide { lens.ingest.Intake.Queue(QUEUED_BATCHES) } {
+        scope {
+            let feeder = fork { feed(r, link) }
+            let receiver = fork { receive_all(r, listener, link) }
+            let why = ""
+            if r.args.tui.on {
+                // The keys come from the terminal even while a program is piped into standard input.
+                let input: i32 = if std.sys.Stdio.is_tty(0) { 0 } else { 1 }
+                let offset_s = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+                let shown = lens.tui.run(input, "http://127.0.0.1:${r.args.port}", offset_s, { =>
+                    hear_signal(signals, link, 0)
+                    link.asked.load(.Relaxed) == 0 && !std.tasks.Task.is_finished(receiver)
+                })
+                if !shown { why = "cannot show logs in this terminal" }
+                // A wrapped command never saw the keys, so it still has to be told.
+                if link.asked.load(.Relaxed) == 0 { link.ask(2) }
+            }
+            while !std.tasks.Task.is_finished(receiver) { hear_signal(signals, link, 50_000_000) }
+            let trouble = std.tasks.Task.join_ok(move receiver)
+            if trouble != "" { why = move trouble }
+            if why != "" { std.sys.Stdio.eprintln("blood-lens: $why") }
+            if !std.tasks.Task.is_finished(feeder) && r.args.wrap is .None {
+                // A read from a pipe that stays open cannot be woken, and everything is stored.
+                std.sys.Process.exit(if why == "" { 0 } else { 1 })
+            }
+            if !std.tasks.Task.is_finished(feeder) { std.tasks.scope_token().cancel() }
+            let code = std.tasks.Task.join_ok(move feeder)
+            if why == "" { code } else { 1 }
+        }
+    }
+}
+
+fn serve(a: ServeArgs) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    std.os.ExitCleanup, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+} fails { Stop } {
+    if a.tui.on && !std.sys.Stdio.is_tty(1) { fail Stop { message: "--tui needs a terminal" } }
+    let r = Run { args: a.clone(), rx: redactor(a)?, from: source_of(a)?, path: a.db.clone() ?? live_path(a.port) }
+    let listener = listen(a.port)?
+    defer std.sys.Net.close(move listener) ?? ()
+    // Before any task starts: threads inherit which signals are held back for the watcher. A thread
+    // without that would let Ctrl-C end the program on the spot, with the queue still full.
+    let watched: Vec<std.sys.Signal> = [.Int, .Term]
+    // The terminal was closed. Under `nohup`, which takes both of these away, that means nothing.
+    if std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
+    let signals = std.sys.Signals.open(watched) catch { _ => fail Stop { message: "cannot watch for Ctrl-C" } }
+    defer signals.close() ?? ()
+    if a.db is .None { prepare_live(r.path)? }
+    if a.tui.on { provide { lens.tui.Board.Live(QUEUED_COMMITS) } { collect(r, listener, signals) } }
+    else { provide { lens.ingest.Live.None, lens.tui.Board.Off } { collect(r, listener, signals) } }
+}

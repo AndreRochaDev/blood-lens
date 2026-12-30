@@ -1,0 +1,15 @@
+/// Limits on memory requests when filtering the memory tier. A stray `.clone()` breaks them.
+namespace lens.store
+
+/// Only the list of answers may grow.
+@budget(max_heap_allocs: 12, max_buffer_copies: 12)
+fn filter_cheaply(h: Hot, f: lens.core.Filter) -> Vec<u64> { h.matching(f) }
+
+test "filtering the ring allocates for the answer, not per row" {
+    let hot = Hot.new(10_000_000)
+    for id in 1u64..=1000 {
+        assert hot.push(id, "api", lens.core.Log { time_ns: id, observed_ns: id, severity: lens.core.INFO, body: "request $id finished without trouble", attributes: "{\"route\":\"/api/users/:id\"}" })
+    }
+    assert filter_cheaply(hot, lens.core.Filter.parse("finished service=api @route")?).len() == 1000
+    assert filter_cheaply(hot, lens.core.Filter.parse("missing")?).is_empty()
+}

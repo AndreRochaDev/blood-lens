@@ -1,0 +1,104 @@
+namespace lens.ingest
+
+/// What the writer did, for tests to look at.
+struct Record { commits: Vec<(u64, u64)> = [], live: Vec<(u64, u64)> = [], troubles: Vec<str> = [], next: u64 = 1, writes: u64 = 0, unindexed: u64 = 0 }
+
+service Seen { fn record() -> Record }
+
+fn new_record() -> std.sync.Shared<std.sync.Mutex<Record>> { std.sync.Shared.new_mutex<Record>(Record {}) }
+
+fn drop_record(move seen: std.sync.Shared<std.sync.Mutex<Record>>) { std.sync.Shared.release_mutex(move seen) }
+
+fn logs_in(batches: [lens.core.Batch]) -> u64 { let n: u64 = 0; for b in batches { n += b.len() }; n }
+
+/// Keeps nothing but counts. Writes numbered from `fail_from` to before `fail_to` fail.
+layer Storage.Fake(fail_from: u64, fail_to: u64): Storage, Live, Seen {
+    let seen: std.sync.Shared<std.sync.Mutex<Record>> = new_record()
+    defer drop_record(move seen)
+
+    fn write(batches: [lens.core.Batch]) -> u64 fails { lens.store.StoreError } {
+        let n = logs_in(batches)
+        std.sync.Shared.with_mutex(seen, { mut r =>
+            r.writes += 1
+            if r.writes >= fail_from && r.writes < fail_to { fail lens.store.StoreError { reason: "disk full" } }
+            let first = r.next
+            r.next += n
+            r.unindexed += n
+            r.commits.push((first, n))
+            first
+        })
+    }
+    fn sweep() -> bool fails { lens.store.StoreError } { false }
+    fn index() -> bool fails { lens.store.StoreError } {
+        std.sync.Shared.with_mutex(seen, { mut r => r.unindexed = r.unindexed.saturating_sub(INDEX_ROWS); r.unindexed > 0 })
+    }
+    fn stored(first_id: u64, move batches: Vec<lens.core.Batch>) {
+        let n = logs_in(batches)
+        std.sync.Shared.with_mutex(seen, { mut r => r.live.push((first_id, n)) })
+    }
+    fn say(message: str) { std.sync.Shared.with_mutex(seen, { mut r => r.troubles.push(message.clone()) }) }
+    fn record() -> Record { std.sync.Shared.with_mutex(seen, { r => r.clone() }) }
+}
+
+fn batch_of(n: u64) -> lens.core.Batch {
+    let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
+    for i in 0..n { group.logs.push(lens.core.Log { time_ns: i, observed_ns: i, body: "x" }) }
+    lens.core.Batch { groups: [move group] }
+}
+
+/// Sends batches of the given sizes, each after its gap, then closes the intake.
+fn send(sizes: [u64], gaps_ms: [i64]) needs { Intake, std.tasks.Tasks } {
+    for i in 0..sizes.len() {
+        std.tasks.sleep(std.time.millis(gaps_ms[i])) ?? ()
+        let _ = Intake.put(batch_of(sizes[i]))
+    }
+    Intake.close()
+}
+
+test "the writer stores everything, in order and in few commits, before it stops" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Intake.Queue(4), Storage.Fake(0, 0) } {
+        let sizes: Vec<u64> = []
+        let gaps: Vec<i64> = []
+        for _ in 0..=t.pick(12) { sizes.push(if t.pick(6) == 0 { COMMIT_ROWS + 500 } else { 1 + t.pick(20) }); gaps.push(t.pick(120).to_i64()) }
+        scope {
+            let sender = fork { send(sizes, gaps) }
+            run_writer()
+            std.tasks.Task.join_ok(move sender)
+        }
+        let r = Seen.record()
+        let total: u64 = 0
+        for n in sizes { total += n }
+        assert r.next == total + 1
+        assert r.live == r.commits
+        assert r.commits.len() <= sizes.len()
+        assert r.troubles.is_empty()
+        assert !Intake.offer(batch_of(1))
+    }
+}
+
+test "small batches that arrive together share a commit" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Intake.Queue(4), Storage.Fake(0, 0) } {
+        scope {
+            let sender = fork { send([1u64, 1, 1, 1, 1, 1], [0i64, 10, 10, 10, 10, 400]) }
+            run_writer()
+            std.tasks.Task.join_ok(move sender)
+        }
+        assert Seen.record().commits == [(1, 5), (6, 1)]
+        // The pause was long enough to index everything but the last log.
+        assert Seen.record().unindexed <= 1
+    }
+}
+
+test "failed writes are reported once, counted, and do not stop the writer" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Intake.Queue(4), Storage.Fake(2, 4) } {
+        scope {
+            let sender = fork { send([1u64, 2, 3, 4], [0i64, 500, 500, 500]) }
+            run_writer()
+            std.tasks.Task.join_ok(move sender)
+        }
+        let r = Seen.record()
+        assert r.commits == [(1, 1), (2, 4)]
+        assert r.live == r.commits
+        assert r.troubles == ["cannot store telemetry: disk full", "storing again, 5 records were lost"]
+    }
+}

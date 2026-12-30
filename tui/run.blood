@@ -1,0 +1,85 @@
+/// Connects the live view to the terminal.
+namespace lens.tui
+
+/// New logs redraw the screen at most this often. Keys redraw at once.
+const FRAME_NS: u64 = 33_000_000
+/// Commits taken in before looking at the keys again.
+const NEWS_PER_ROUND: u64 = 8
+/// How often to ask whether to go on, at least.
+const LOOK_NS: u64 = 250_000_000
+/// Memory for the logs on view.
+const KEEP_BYTES: u64 = 64_000_000
+
+/// What a look at the board brought. With `more`, it is worth looking again right after drawing.
+@derive(Copy)
+struct Caught { changed: bool, more: bool }
+
+fn catch_up(mut s: Screen, mut heard: str) -> Caught needs { Board } {
+    let taken: u64 = 0
+    while taken < NEWS_PER_ROUND {
+        let news = Board.next()
+        match move news { .Some(n) => s.add(move n), .None => break }
+        taken += 1
+    }
+    let changed = taken > 0
+    let missed = Board.missed()
+    if missed != s.missed { s.missed = missed; changed = true }
+    // A key clears a message, so only a new one may bring it back.
+    let message = Board.message()
+    if message != heard { s.message = message.clone(); heard = move message; changed = true }
+    Caught { changed, more: taken == NEWS_PER_ROUND }
+}
+
+/// Shows the live view until the person quits, the terminal goes away or `go_on` answers `false`.
+/// Answers `false` if there is no usable terminal. `input` is the descriptor to read keys from.
+pub fn run(input: i32, address: str, offset_s: i64, go_on: || -> bool) -> bool needs {
+    Board, std.os.ExitCleanup, std.os.Libc, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    let s = Screen.new(address, offset_s, KEEP_BYTES) catch { lens.core.BadQuery { .. } => return false }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    Board.attach(wake.waker())
+    let config = tui.RunConfig { title: "blood-lens" }
+    let rt = tui.Runtime.new<()>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let h = terminal.host_open_fds(input, 1, terminal.HostOptions {})
+    let opened = h.is_tty()
+    if opened { show(mut s, mut rt, mut h, wake, go_on) }
+    terminal.Host.close(move h) == 0 && opened
+}
+
+fn show(mut s: Screen, mut rt: tui.Runtime<()>, mut h: terminal.Host, wake: terminal.WakeChannel, go_on: || -> bool) needs {
+    Board, std.os.ExitCleanup, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    let size = h.size()
+    if size.ws_col > 0 && size.ws_row > 0 { rt.resize(size.ws_col, size.ws_row); rt.note_host_size(size) }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let heard = ""
+    let drawn: u64 = 0
+    let waiting = false
+    while h.is_tty() && go_on() {
+        let caught = catch_up(mut s, mut heard)
+        if caught.changed { waiting = true }
+        let now = h.now()
+        if waiting && now >= drawn + FRAME_NS { rt.mark_dirty(); waiting = caught.more }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { return }
+        if rt.is_dirty() {
+            let _ = rt.render(now) { mut v => s.draw(mut v) }
+            if !rt.flush(mut h) { return }
+            drawn = now
+        }
+        let deadline = rt.keys.wait_deadline(if waiting { drawn + FRAME_NS } else { now + LOOK_NS })
+        if rt.poll_host(mut h, wake, deadline, mut scratch) < 0 { return }
+        events.clear()
+        rt.step_bytes(b"", h.now(), mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        for ev in events {
+            let _ = rt.route_event(ev)
+            match s.on_event(ev, rt.rx.view_of()) {
+                .Quit => return
+                .Redraw => rt.mark_dirty()
+                .None => ()
+            }
+        }
+    }
+}

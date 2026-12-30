@@ -1,0 +1,46 @@
+namespace lens.ingest
+
+fn bodies(batch: lens.core.Batch) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in batch.groups { for log in g.logs { out.push("${g.resource.service}: ${log.body}") } }
+    out
+}
+
+test "lines are the same however the stream is cut into chunks" (seed: u64, mut t: std.Tape) {
+    let rx = lens.core.Redactor.off()
+    let text = "first\r\n\n{\"msg\":\"json é\",\"service\":\"db\"}\nsecond → é\n   \nlast"
+    let whole = LineFeed.new(.Pipe, "api")
+    let expected = bodies(whole.push(rx, text, 1))
+    expected.append_move(bodies(whole.finish(rx, 1)))
+    assert expected == ["api: first", "api: second → é", "db: json é", "api: last"]
+    let f = LineFeed.new(.Pipe, "api")
+    let bytes = std.bytes.of_str(text)
+    let got: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.num.min(at + 1 + t.pick(12), text.len())
+        got.append_move(bodies(f.push(rx, bytes[at..next], 1)))
+        at = next
+    }
+    got.append_move(bodies(f.finish(rx, 1)))
+    // Grouping by service may reorder lines inside one batch, never lose or change them.
+    got.sort()
+    expected.sort()
+    assert got == expected
+}
+
+test "a line without end is cut once and the next line is whole" {
+    let rx = lens.core.Redactor.off()
+    let f = LineFeed.new(.Pipe, "api")
+    let kept: u64 = 0
+    for _ in 0..40 { kept += f.push(rx, std.text.repeat("x", 10_000), 1).len() }
+    assert kept == 1
+    assert f.rest.len() == 0
+    let after = bodies(f.push(rx, "tail\nnext\n", 1))
+    assert after == ["api: next"]
+    // The same line in one chunk.
+    let g = LineFeed.new(.Pipe, "api")
+    let batch = g.push(rx, "${std.text.repeat("y", 300_000)}\nnext\n", 1)
+    assert batch.len() == 2
+    assert batch.groups[0].logs[0].body.len() == MAX_LINE + CUT_MARK.len()
+}

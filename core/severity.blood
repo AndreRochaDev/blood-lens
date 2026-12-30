@@ -1,0 +1,36 @@
+/// Severity names and their OTLP numbers.
+namespace lens.core
+
+pub const TRACE: u8 = 1
+pub const DEBUG: u8 = 5
+pub const INFO: u8 = 9
+pub const WARN: u8 = 13
+pub const ERROR: u8 = 17
+pub const FATAL: u8 = 21
+
+/// The short name for a severity number, or `""` for 0 and unknown numbers.
+pub fn severity_name(number: u8) -> str {
+    if number == 0 || number > 24 { return "" }
+    match (number - 1) / 4 { 0 => "TRACE", 1 => "DEBUG", 2 => "INFO", 3 => "WARN", 4 => "ERROR", _ => "FATAL" }
+}
+
+/// Reads a level name as loggers commonly write it, ignoring case.
+pub fn severity_from_name(name: str) -> Option<u8> {
+    match std.text.ascii_lower_str(name.trim()) {
+        "trace" | "trc" | "verbose" | "silly" => .Some(TRACE)
+        "debug" | "dbg" | "debu" => .Some(DEBUG)
+        "info" | "inf" | "information" | "informational" | "log" => .Some(INFO)
+        "notice" => .Some(INFO + 1)
+        "warn" | "wrn" | "warning" => .Some(WARN)
+        "error" | "err" | "eror" | "severe" => .Some(ERROR)
+        "critical" | "crit" | "alert" => .Some(ERROR + 1)
+        "fatal" | "ftl" | "panic" | "emerg" | "emergency" => .Some(FATAL)
+        _ => .None
+    }
+}
+
+/// Reads the numeric levels of pino and bunyan (10-60) and of Python logging (10-50), which agree
+/// except at 40 and 50. pino is far more common in JSON logs, so it wins.
+pub fn severity_from_number(level: u64) -> Option<u8> {
+    match level { 10 => .Some(TRACE), 20 => .Some(DEBUG), 30 => .Some(INFO), 40 => .Some(WARN), 50 => .Some(ERROR), 60 => .Some(FATAL), _ => .None }
+}

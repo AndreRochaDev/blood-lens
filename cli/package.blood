@@ -1,0 +1,17 @@
+/// The `blood-lens` program.
+Package {
+    name: "lens.cli"
+    version: "0.1.0"
+    entry: "lens.cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "lens.core" }
+        Dep { name: "lens.ingest", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "lens.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "lens.tui", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

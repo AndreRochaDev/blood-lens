@@ -1,0 +1,148 @@
+/// The OTLP/HTTP receiver: `POST /v1/logs`, `/v1/traces` and `/v1/metrics` in Protobuf or JSON.
+namespace lens.ingest
+
+/// The largest body, before and after decompression. Exporters send far smaller batches.
+pub const MAX_BODY: u64 = 16_777_216
+
+const LOGS: u32 = 1
+const TRACES: u32 = 2
+const METRICS: u32 = 3
+const HEALTH: u32 = 4
+
+@derive(Copy, Eq)
+enum Encoding { Protobuf, Json }
+
+/// A refusal: the HTTP status and what the exporter's log should say.
+struct Refused { status: u16, reason: str }
+
+/// The media type without parameters such as `charset`.
+fn encoding_of(req: http.Request) -> Encoding fails { Refused } {
+    let full = req.header("content-type") ?? ""
+    let kind = full.split(";")[0].trim()
+    if std.text.eq_fold(kind, "application/x-protobuf") { return .Protobuf }
+    if std.text.eq_fold(kind, "application/json") { return .Json }
+    fail Refused { status: 415, reason: "send application/x-protobuf or application/json" }
+}
+
+fn bad_coding(name: str) -> Refused {
+    Refused { status: 400, reason: "the body is not valid $name, or unpacks to more than ${MAX_BODY / 1_048_576} MiB" }
+}
+
+/// The decompressed body, or `.None` when it was not compressed.
+fn unpacked(req: http.Request) -> Option<Vec<u8>> fails { Refused } {
+    let coding = (req.header("content-encoding") ?? "").trim()
+    let body = req.body_bytes()
+    if coding == "" || std.text.eq_fold(coding, "identity") { return .None }
+    if std.text.eq_fold(coding, "gzip") || std.text.eq_fold(coding, "x-gzip") {
+        return .Some(std.compress.gzip.decompress(body, MAX_BODY) catch { _ => fail bad_coding("gzip") })
+    }
+    if std.text.eq_fold(coding, "zstd") { return .Some(std.compress.zstd.decompress(body, MAX_BODY) catch { _ => fail bad_coding("zstd") }) }
+    fail Refused { status: 415, reason: "send gzip, zstd or uncompressed bodies" }
+}
+
+/// `ExportXServiceResponse`. All three signals share field numbers and differ only in the JSON name
+/// of the count.
+fn accepted(route: u32, enc: Encoding, rejected: u64, why: str) -> http.Response {
+    match enc {
+        .Protobuf => {
+            let top = proto.Writer.new()
+            if rejected > 0 {
+                let partial = proto.Writer.new()
+                partial.int64(1, rejected.to_i64())
+                partial.string(2, why)
+                top.message(1, partial.finish())
+            }
+            http.Response.bytes(200, top.finish()).with_content_type("application/x-protobuf")
+        }
+        .Json => {
+            let name = match route { LOGS => "rejectedLogRecords", TRACES => "rejectedSpans", _ => "rejectedDataPoints" }
+            let text = if rejected == 0 { "{}" } else { "{\"partialSuccess\":{\"$name\":\"$rejected\",\"errorMessage\":${std.json.encode(why)}}}" }
+            http.Response.text(200, move text).with_content_type("application/json")
+        }
+    }
+}
+
+/// A `google.rpc.Status` in the request's encoding, as OTLP asks.
+fn refused(status: u16, enc: Encoding, reason: str) -> http.Response {
+    // INVALID_ARGUMENT for what the sender must fix, UNAVAILABLE for what it should retry.
+    let code: i32 = if status == 503 { 14 } else { 3 }
+    match enc {
+        .Protobuf => {
+            let w = proto.Writer.new()
+            w.int32(1, code)
+            w.string(2, reason)
+            http.Response.bytes(status, w.finish()).with_content_type("application/x-protobuf")
+        }
+        .Json => http.Response.text(status, "{\"code\":$code,\"message\":${std.json.encode(reason)}}").with_content_type("application/json")
+    }
+}
+
+/// Whether a browser page at `origin` is served from this machine.
+fn is_local_origin(origin: str) -> bool {
+    let rest = if origin.starts_with("http://") { origin[7..] } else if origin.starts_with("https://") { origin[8..] } else { return false }
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest == host { return true }
+        if rest.starts_with(host) && rest.byte(host.len()) == ':' { return true }
+    }
+    false
+}
+
+/// Decodes one export request and queues it. Decoding redacts, so nothing secret passes this point.
+fn receive(rx: lens.core.Redactor, route: u32, enc: Encoding, data: [u8]) -> http.Response needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {
+    let d = lens.core.Decoding { received_ns: std.sys.Clock.wall().ns.to_u64(), max_bytes: MAX_BODY }
+    if route == METRICS {
+        let points = if enc == .Protobuf { lens.core.count_metric_points(data, d)? } else { lens.core.count_metric_points_json(data)? }
+        return accepted(METRICS, enc, points, "blood-lens does not store metrics yet")
+    }
+    let batch = match (route, enc) {
+        (LOGS, .Protobuf) => lens.core.decode_logs(rx, data, d)?
+        (LOGS, .Json) => lens.core.decode_logs_json(rx, data, d)?
+        (_, .Protobuf) => lens.core.decode_traces(rx, data, d)?
+        (_, .Json) => lens.core.decode_traces_json(rx, data, d)?
+    }
+    let rejected = batch.rejected
+    if batch.len() > 0 && !Intake.offer(move batch) { fail Refused { status: 503, reason: "blood-lens is busy, retry" } }
+    accepted(route, enc, rejected, "records with an invalid trace or span ID were dropped")
+}
+
+fn unpack_and_receive(rx: lens.core.Redactor, req: http.Request, enc: Encoding) -> http.Response needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {
+    match unpacked(req)? {
+        .Some(plain) => receive(rx, req.route_id, enc, plain)?
+        .None => receive(rx, req.route_id, enc, req.body_bytes())?
+    }
+}
+
+/// Answers OTLP requests. Bind it to this machine only: anyone who can reach it can write to it.
+pub layer App.Otlp(rx: lens.core.Redactor): http.App needs { Intake, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/logs", LOGS)?
+        b.add(.Post, "/v1/traces", TRACES)?
+        b.add(.Post, "/v1/metrics", METRICS)?
+        b.add(.Get, "/health", HEALTH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let origin = req.header("origin")
+        let cors = http.CorsConfig { allow_methods: "POST, OPTIONS", allow_headers: "content-type, content-encoding", max_age_secs: .Some(600) }
+        if origin is .Some(from) {
+            // Pages on the web must not write to a server on this machine.
+            if !is_local_origin(from) { return http.Response.text(403, "only pages served from this machine may send telemetry\n") }
+            cors.allow_origins.push(from.clone())
+        }
+        if req.cors_preflight(cors) is .Some(answer) { return answer }
+        let answer = if http.unmatched_response(req) is .Some(other) { other } else if req.route_id == HEALTH { http.Response.text(200, "ok\n") } else {
+            match try encoding_of(req) {
+                .Err(e) => refused(e.status, .Json, e.reason)
+                .Ok(enc) => unpack_and_receive(rx, req, enc) catch {
+                    Refused { status, reason } => {
+                        let r = refused(status, enc, reason)
+                        if status == 503 { (move r).with_header("Retry-After", "1") } else { r }
+                    }
+                    lens.core.BadPayload { at, reason } => refused(400, enc, "$reason at byte $at")
+                }
+            }
+        }
+        req.apply_cors(mut answer, cors)
+        answer
+    }
+}

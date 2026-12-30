@@ -1,0 +1,278 @@
+/// Turns one line of program output into a log: a JSON object with well-known fields, or plain text.
+namespace lens.core
+
+/// A parsed line and the service it names, if it names one.
+@derive(Eq, Show)
+pub struct Line { pub service: Option<str>, pub log: Log }
+
+/// Parses lines, reusing its buffers between them.
+pub struct LineParser { priv doc: std.json.Doc, priv source: Source }
+
+pub fn LineParser.new(source: Source) -> LineParser { LineParser { doc: std.json.Doc.new(), source } }
+
+/// The fields that loggers name in many ways.
+@derive(Copy, Eq)
+enum Role { Time, Level, Message, Service, Trace, Span }
+
+/// What a top-level key means, and its rank among keys with the same role. Lower wins.
+fn role_of(key: str) -> Option<(Role, u8)> {
+    match std.text.ascii_lower_str(key) {
+        "timestamp" | "@timestamp" | "@t" => .Some((.Time, 0))
+        "time" | "ts" => .Some((.Time, 1))
+        "level" | "@l" | "log.level" => .Some((.Level, 0))
+        "severity" | "lvl" | "levelname" => .Some((.Level, 1))
+        "message" | "msg" | "@m" => .Some((.Message, 0))
+        "body" | "event" => .Some((.Message, 1))
+        "service" | "service.name" | "service_name" => .Some((.Service, 0))
+        "app" => .Some((.Service, 1))
+        "logger" => .Some((.Service, 2))
+        "trace_id" | "traceid" | "trace.id" => .Some((.Trace, 0))
+        "dd.trace_id" => .Some((.Trace, 1))
+        "span_id" | "spanid" | "span.id" => .Some((.Span, 0))
+        "dd.span_id" => .Some((.Span, 1))
+        _ => .None
+    }
+}
+
+/// Epoch seconds, milliseconds, microseconds or nanoseconds, told apart by size.
+fn epoch_ns(n: u64) -> u64 {
+    if n < 100_000_000_000 { n * 1_000_000_000 }
+    else if n < 100_000_000_000_000 { n * 1_000_000 }
+    else if n < 100_000_000_000_000_000 { n * 1_000 }
+    else { n }
+}
+
+/// `.None` for a time without a zone. The caller then uses the arrival time, which for a live
+/// stream is closer to the truth than a guessed zone.
+fn time_value(v: std.json.DocNode) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return if n == 0 { .None } else { .Some(epoch_ns(n)) } }
+    if v.as_f64() is .Some(seconds) {
+        return if seconds > 0.0 && seconds < 10_000_000_000.0 { .Some((seconds * 1_000_000.0).to_u64() * 1_000) } else { .None }
+    }
+    let .Some(text) = v.as_str() else { return .None }
+    let at = std.time.parse_rfc3339(text.replace(" ", "T")) catch { std.Malformed { .. } => return .None }
+    if at.ns <= 0 { .None } else { .Some(at.ns.to_u64()) }
+}
+
+fn level_value(v: std.json.DocNode) -> Option<u8> {
+    if v.as_u64() is .Some(n) { return severity_from_number(n) }
+    severity_from_name(v.as_str() ?? "")
+}
+
+/// Datadog writes the low half of the trace ID as a decimal number.
+fn trace_value(v: std.json.DocNode) -> Option<TraceId> {
+    let found = if v.as_str() is .Some(text) {
+        match TraceId.from_hex(text) {
+            .Some(id) => id
+            .None => TraceId { hi: 0, lo: std.num.parse_u64(text) ?? 0 }
+        }
+    } else { TraceId { hi: 0, lo: v.as_u64() ?? 0 } }
+    if found.is_none() { .None } else { .Some(found) }
+}
+
+fn span_value(v: std.json.DocNode) -> Option<SpanId> {
+    let found = if v.as_str() is .Some(text) {
+        match SpanId.from_hex(text) { .Some(id) => id, .None => SpanId { value: std.num.parse_u64(text) ?? 0 } }
+    } else { SpanId { value: v.as_u64() ?? 0 } }
+    if found.is_none() { .None } else { .Some(found) }
+}
+
+/// Appends any JSON value without its secrets.
+fn node_to_json(rx: Redactor, n: std.json.DocNode, mut out: std.bytes.Bytes) {
+    match n.kind() {
+        .Str => put_text(rx, n.as_str_bytes() ?? "", mut out)
+        .Array => {
+            out.push_byte('[')
+            let items = n.elems()
+            let first = true
+            while items.next(n) is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                node_to_json(rx, item, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let members = n.fields()
+            let first = true
+            while members.next(n) is .Some(member) {
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str_bytes(mut out, member.key())
+                out.push_byte(':')
+                if rx.hides(member.key()) { std.json.push_str(mut out, REDACTED) } else { node_to_json(rx, member.value, mut out) }
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_bytes(n.raw_bytes())
+    }
+}
+
+/// Writes any JSON value at the open key. Objects become dotted keys.
+fn put_node(rx: Redactor, mut w: AttrWriter, n: std.json.DocNode) {
+    match n.kind() {
+        .Str => w.text(rx, n.as_str_bytes() ?? "")
+        .Object => {
+            let members = n.fields()
+            while members.next(n) is .Some(member) {
+                let mark = w.enter(rx, member.key())
+                put_node(rx, mut w, member.value)
+                w.leave(mark)
+            }
+        }
+        _ => {
+            let out = std.bytes.Bytes.new()
+            node_to_json(rx, n, mut out)
+            w.json(out)
+        }
+    }
+}
+
+/// The best field seen so far for each role, and what it said.
+struct Known {
+    log: Log
+    service: Option<str> = .None
+    /// Position of the winning top-level member per role, or `MAX`.
+    at: [u64; 6]
+    rank: [u8; 6]
+}
+
+/// Uses `v` for its role when it outranks what is there and its value makes sense.
+fn Known.offer(mut k: Known, rx: Redactor, key: str, v: std.json.DocNode, at: u64) {
+    let .Some((role, rank)) = role_of(key) else { return }
+    let slot: u64 = match role { .Time => 0, .Level => 1, .Message => 2, .Service => 3, .Trace => 4, .Span => 5 }
+    if rank >= k.rank[slot] { return }
+    match role {
+        .Time => { let .Some(ns) = time_value(v) else { return }; k.log.time_ns = ns }
+        .Level => {
+            let .Some(n) = level_value(v) else { return }
+            k.log.severity = n
+            k.log.severity_text = v.as_str() ?? ""
+        }
+        .Message => { let .Some(text) = v.as_str_bytes() else { return }; k.log.body = rx.clean(text) }
+        .Service => { let .Some(name) = v.as_str() else { return }; k.service = .Some(move name) }
+        .Trace => { let .Some(id) = trace_value(v) else { return }; k.log.trace = id }
+        .Span => { let .Some(id) = span_value(v) else { return }; k.log.span = id }
+    }
+    k.at[slot] = at
+    k.rank[slot] = rank
+}
+
+fn parse_object(rx: Redactor, top: std.json.DocNode, source: Source, received_ns: u64) -> Line {
+    let max = std.u64.MAX
+    let k = Known {
+        log: Log { time_ns: 0, observed_ns: received_ns, body: "", source }
+        at: [max, max, max, max, max, max]
+        rank: [255, 255, 255, 255, 255, 255]
+    }
+    let members = top.fields()
+    let i: u64 = 0
+    while members.next(top) is .Some(member) {
+        k.offer(rx, member.key_str(), member.value, i)
+        i += 1
+    }
+    // Elastic and Datadog nest these one level down. There they also stay attributes.
+    let outer = top.fields()
+    while outer.next(top) is .Some(member) {
+        let name = member.key_str()
+        if !(name == "service" || name == "trace" || name == "span" || name == "log" || name == "dd") { continue }
+        let inner = member.value.fields()
+        while inner.next(member.value) is .Some(field) { k.offer(rx, "$name.${field.key_str()}", field.value, max) }
+    }
+    let w = AttrWriter.new()
+    let rest = top.fields()
+    i = 0
+    while rest.next(top) is .Some(member) {
+        let used = false
+        for at in k.at { if at == i { used = true } }
+        i += 1
+        if used { continue }
+        let mark = w.enter(rx, member.key())
+        put_node(rx, mut w, member.value)
+        w.leave(mark)
+    }
+    let Known { log, service, .. } = move k
+    log.attributes = AttrWriter.finish(move w)
+    settle(mut log, Decoding { received_ns })
+    Line { service: move service, log: move log }
+}
+
+/// How far into a plain line a level name is looked for.
+const LEVEL_WINDOW: u64 = 120
+
+/// Finds a level in plain text: a name in capitals, `[error]`, `level=error`, or `error:` at the start.
+fn level_in(text: [u8]) -> u8 {
+    let end = std.num.min(text.len(), LEVEL_WINDOW)
+    let at: u64 = 0
+    while at < end {
+        if !std.text.is_ascii_alpha(text[at]) { at += 1; continue }
+        let from = at
+        let capitals = true
+        while at < text.len() && std.text.is_ascii_alpha(text[at]) {
+            if !std.text.is_ascii_upper(text[at]) { capitals = false }
+            at += 1
+        }
+        if at - from < 3 || at - from > 11 { continue }
+        let before = if from == 0 { ' ' } else { text[from - 1] }
+        let after = if at == text.len() { ' ' } else { text[at] }
+        let joined = std.text.is_ascii_digit(before) || before == '_' || after == '_' || std.text.is_ascii_digit(after)
+        let marked = (before == '[' && after == ']') || (from == 0 && (after == ':' || after == '[')) || (before == '=' && names_level(text[0..from - 1])) || (before == '"' && after == '"' && from >= 2 && text[from - 2] == '=')
+        if joined || !(capitals || marked) { continue }
+        let word = std.text.from_utf8_lossy(text[from..at])
+        if word == "LOG" || word == "log" { continue }
+        if severity_from_name(word) is .Some(n) { return n }
+    }
+    if starts_with(text, "Traceback (most recent call last)") { return ERROR }
+    0
+}
+
+fn starts_with(text: [u8], prefix: str) -> bool { text.len() >= prefix.len() && std.bytes.eq(text[0..prefix.len()], prefix) }
+
+/// Whether `before`, the text left of a `=`, ends in a level key.
+fn names_level(before: [u8]) -> bool {
+    for name in ["level", "lvl", "severity"] {
+        if before.len() >= name.len() && std.bytes.eq(before[before.len() - name.len()..before.len()], name) { return true }
+    }
+    false
+}
+
+/// The run of hex digits that follows `name` and a separator, when it is exactly `len` long.
+fn hex_after(text: str, names: [str], len: u64) -> Option<str> {
+    for name in names {
+        let at = std.text.find(text, name) catch { NotFound { .. } => continue }
+        at += name.len()
+        while at < text.len() && (text.byte(at) == '=' || text.byte(at) == ':' || text.byte(at) == '"' || text.byte(at) == ' ') { at += 1 }
+        let from = at
+        while at < text.len() && std.text.is_ascii_hexdigit(text.byte(at)) { at += 1 }
+        if at - from == len { return .Some(text[from..at].clone()) }
+    }
+    .None
+}
+
+fn parse_text(rx: Redactor, line: [u8], source: Source, received_ns: u64) -> Line {
+    let plain = std.bytes.Bytes.with_capacity(line.len())
+    let pending: ansi.Pending = .None
+    ansi.strip_into(line, mut pending, .All, mut plain)
+    let end = plain.len()
+    while end > 0 && std.text.is_ascii_space(plain.byte(end - 1)) { end -= 1 }
+    plain.truncate(end)
+    let log = Log { time_ns: 0, observed_ns: received_ns, severity: level_in(plain), body: rx.clean(plain), source }
+    if log.body.contains("race") {
+        if hex_after(log.body, ["trace_id", "traceId", "trace.id", "traceid", "TraceId"], 32) is .Some(hex) { log.trace = TraceId.from_hex(hex) ?? TraceId {} }
+        if hex_after(log.body, ["span_id", "spanId", "span.id", "spanid", "SpanId"], 16) is .Some(hex) { log.span = SpanId.from_hex(hex) ?? SpanId {} }
+    }
+    settle(mut log, Decoding { received_ns })
+    Line { service: .None, log: move log }
+}
+
+/// Parses one line without its newline. A line that is not a whole JSON object is plain text, so
+/// nothing is ever refused.
+pub fn LineParser.parse(mut p: LineParser, rx: Redactor, line: [u8], received_ns: u64) -> Line {
+    let at = std.json.skip_ws(line, 0)
+    if at < line.len() && line[at] == '{' {
+        let whole = try { p.doc.parse_bytes_into(line)?; true } catch { std.json.Bad { .. } => false }
+        if whole && p.doc.root().is_object() { return parse_object(rx, p.doc.root(), p.source, received_ns) }
+    }
+    parse_text(rx, line, p.source, received_ns)
+}

@@ -1,0 +1,105 @@
+/// The canonical event model. Every ingestion path produces it and every reader consumes it.
+namespace lens.core
+
+/// How a log line reached us.
+@derive(Copy, Eq, Hash, Show)
+pub enum Source { Otlp, Pipe, Wrap }
+
+pub fn Source.code(s: Source) -> i64 { match s { .Otlp => 0, .Pipe => 1, .Wrap => 2 } }
+
+pub fn Source.from_code(code: i64) -> Source { match code { 1 => .Pipe, 2 => .Wrap, _ => .Otlp } }
+
+/// The process or service that emitted telemetry.
+@derive(Eq, Show, std.Default)
+pub struct Resource {
+    pub service: str = ""
+    pub instance: str = ""
+    pub environment: str = ""
+    /// Every resource attribute as one JSON object, already redacted.
+    pub attributes: str = "{}"
+}
+
+fn hash_part(mut hash: std.hash.Xxh64, part: [u8]) {
+    hash.update(part)
+    hash.update([0u8])
+}
+
+/// Identifies equal resources. Collisions only merge display metadata.
+pub fn Resource.fingerprint(r: Resource) -> u64 {
+    let hash = std.hash.Xxh64.new(0)
+    hash_part(mut hash, r.service)
+    hash_part(mut hash, r.instance)
+    hash_part(mut hash, r.environment)
+    hash_part(mut hash, r.attributes)
+    hash.finish()
+}
+
+/// One log line. Text and attributes are already redacted.
+@derive(Eq, Show)
+pub struct Log {
+    pub time_ns: u64
+    pub observed_ns: u64
+    /// OTLP severity number: 1-24, or 0 when unknown.
+    pub severity: u8 = 0
+    pub severity_text: str = ""
+    pub body: str
+    pub trace: TraceId = TraceId {}
+    pub span: SpanId = SpanId {}
+    /// A flat JSON object. Nested objects become dotted keys.
+    pub attributes: str = "{}"
+    /// Groups repeats of one error. Zero below WARN.
+    pub signature: u64 = 0
+    pub source: Source = .Otlp
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Status { Unset, Ok, Error }
+
+pub fn Status.code(s: Status) -> i64 { match s { .Unset => 0, .Ok => 1, .Error => 2 } }
+
+pub fn Status.from_code(code: i64) -> Status { match code { 1 => .Ok, 2 => .Error, _ => .Unset } }
+
+@derive(Eq, Show)
+pub struct Span {
+    pub trace: TraceId
+    pub span: SpanId
+    pub parent: SpanId = SpanId {}
+    pub scope: str = ""
+    pub name: str = ""
+    /// OTLP span kind: 0 unspecified, 1 internal, 2 server, 3 client, 4 producer, 5 consumer.
+    pub kind: u8 = 0
+    pub start_ns: u64 = 0
+    pub end_ns: u64 = 0
+    pub status: Status = .Unset
+    pub status_message: str = ""
+    pub flags: u32 = 0
+    pub attributes: str = "{}"
+    /// JSON array of `{"time_ns","name","attributes"}`.
+    pub events: str = "[]"
+    /// JSON array of `{"trace_id","span_id","attributes"}`.
+    pub links: str = "[]"
+}
+
+/// Zero when a clock ran backwards.
+pub fn Span.duration_ns(s: Span) -> u64 { s.end_ns.saturating_sub(s.start_ns) }
+
+/// Telemetry from one resource.
+@derive(Eq, Show, std.Default)
+pub struct Group {
+    pub resource: Resource = Resource {}
+    pub logs: Vec<Log> = []
+    pub spans: Vec<Span> = []
+}
+
+/// One decoded request or read. `rejected` counts records dropped for invalid IDs.
+@derive(Eq, Show, std.Default)
+pub struct Batch {
+    pub groups: Vec<Group> = []
+    pub rejected: u64 = 0
+}
+
+pub fn Batch.len(b: Batch) -> u64 {
+    let n: u64 = 0
+    for g in b.groups { n += g.logs.len() + g.spans.len() }
+    n
+}

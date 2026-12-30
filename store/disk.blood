@@ -1,0 +1,363 @@
+/// The SQLite tier: schema, batched writes and retention.
+///
+/// Storing a row takes about 4 µs and indexing its words five times that, so rows are stored at
+/// once and `Disk.index` catches up when the writer is idle. Searches scan what it has not reached.
+/// Each block of `BLOCK` rows has its own index, so old rows leave by dropping whole tables.
+///
+/// bsqlite v0.0.28 limits the index's options. Any but the defaults make the database read-only
+/// (#12227), alternating writes between tables breaks batching (#12228), and `contentless_delete=1`
+/// is never batched, which makes it four times slower.
+namespace lens.store
+
+/// Stored in `PRAGMA user_version`. Raise it when `SCHEMA` changes.
+const SCHEMA_VERSION: i64 = 1
+
+const SCHEMA: str = """
+CREATE TABLE resources(id INTEGER PRIMARY KEY, fingerprint INTEGER NOT NULL UNIQUE, service TEXT NOT NULL, instance TEXT NOT NULL, environment TEXT NOT NULL, attributes TEXT NOT NULL, logs INTEGER NOT NULL DEFAULT 0, error_logs INTEGER NOT NULL DEFAULT 0, spans INTEGER NOT NULL DEFAULT 0, error_spans INTEGER NOT NULL DEFAULT 0, last_ns INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE logs(id INTEGER PRIMARY KEY, time_ns INTEGER NOT NULL, observed_ns INTEGER NOT NULL, resource_id INTEGER NOT NULL, severity INTEGER NOT NULL, severity_text TEXT NOT NULL, body TEXT NOT NULL, trace_id BLOB, span_id BLOB, signature INTEGER NOT NULL, attributes TEXT NOT NULL, source INTEGER NOT NULL);
+CREATE INDEX logs_trace ON logs(trace_id);
+CREATE TABLE search_index(indexed_to INTEGER NOT NULL);
+INSERT INTO search_index VALUES(0);
+CREATE TABLE spans(trace_id BLOB NOT NULL, span_id BLOB NOT NULL, parent_id BLOB, resource_id INTEGER NOT NULL, scope TEXT NOT NULL, name TEXT NOT NULL, kind INTEGER NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, status INTEGER NOT NULL, status_message TEXT NOT NULL, flags INTEGER NOT NULL, attributes TEXT NOT NULL, events TEXT NOT NULL, links TEXT NOT NULL, PRIMARY KEY(trace_id, span_id));
+CREATE INDEX spans_start ON spans(start_ns);
+CREATE TABLE traces(trace_id BLOB PRIMARY KEY, root_name TEXT NOT NULL, resource_id INTEGER NOT NULL, has_root INTEGER NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, spans INTEGER NOT NULL, error_spans INTEGER NOT NULL, logs INTEGER NOT NULL, error_logs INTEGER NOT NULL);
+CREATE INDEX traces_start ON traces(start_ns);
+"""
+
+const INSERT_LOG: str = "INSERT INTO logs(id,time_ns,observed_ns,resource_id,severity,severity_text,body,trace_id,span_id,signature,attributes,source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"
+
+/// A checkpoint or another process may hold a lock for a moment.
+const LOCK_WAIT_MS: i64 = 2000
+
+/// Rows per full-text index. Log `id` belongs to `logs_fts_<id / BLOCK>`.
+const BLOCK: u64 = 65_536
+
+/// Exporters resend a batch when a reply gets lost, so a span may arrive twice.
+const INSERT_SPAN: str = "INSERT INTO spans(trace_id,span_id,parent_id,resource_id,scope,name,kind,start_ns,end_ns,status,status_message,flags,attributes,events,links) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT DO NOTHING"
+
+/// Spans set a trace's times. Logs only do until the first span arrives.
+const UPSERT_TRACE: str = """
+INSERT INTO traces(trace_id,root_name,resource_id,has_root,start_ns,end_ns,spans,error_spans,logs,error_logs) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+ON CONFLICT(trace_id) DO UPDATE SET
+root_name=CASE WHEN excluded.has_root=1 OR (traces.has_root=0 AND traces.root_name='') THEN excluded.root_name ELSE traces.root_name END,
+resource_id=CASE WHEN excluded.has_root=1 OR (traces.has_root=0 AND traces.root_name='') THEN excluded.resource_id ELSE traces.resource_id END,
+has_root=max(traces.has_root,excluded.has_root),
+start_ns=CASE WHEN traces.spans=0 AND excluded.spans>0 THEN excluded.start_ns WHEN traces.spans>0 AND excluded.spans=0 THEN traces.start_ns ELSE min(traces.start_ns,excluded.start_ns) END,
+end_ns=CASE WHEN traces.spans=0 AND excluded.spans>0 THEN excluded.end_ns WHEN traces.spans>0 AND excluded.spans=0 THEN traces.end_ns ELSE max(traces.end_ns,excluded.end_ns) END,
+spans=traces.spans+excluded.spans, error_spans=traces.error_spans+excluded.error_spans, logs=traces.logs+excluded.logs, error_logs=traces.error_logs+excluded.error_logs
+"""
+
+/// An open database. One task owns the writer; readers open their own.
+pub linear struct Disk {
+    priv db: bsqlite.Database
+    priv next_id: u64
+    /// Database IDs by `Resource.fingerprint`.
+    priv resources: std.SecureMap<u64, i64>
+    /// Something failed, so the connection may be useless and `resources` may name rows that were
+    /// rolled back.
+    priv stale: bool = false
+    /// Where the file is, or `""` in memory.
+    priv path: str
+    priv key: std.crypto.SipKey
+}
+
+fn broken(e: bsqlite.Error) -> StoreError { StoreError { reason: bsqlite.error_text(e) } }
+
+/// The integer in the first cell, or 0.
+fn first_int(rows: bsqlite.RowSet) -> i64 { if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+/// SQLite integers are signed. A time past the year 2262 is stored as that year.
+fn ns(value: u64) -> bsqlite.OwnedVal { .Int(std.num.min(value, 9_223_372_036_854_775_807).to_i64()) }
+
+fn trace_val(id: lens.core.TraceId) -> bsqlite.OwnedVal { if id.is_none() { .Null } else { .Blob(id.to_bytes()) } }
+
+fn span_val(id: lens.core.SpanId) -> bsqlite.OwnedVal { if id.is_none() { .Null } else { .Blob(id.to_bytes()) } }
+
+fn text(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
+
+fn end(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        .WrongOwner(orphan) => { bsqlite.internal.release_statement(move orphan); fail bsqlite.Error.Usage }
+    }
+}
+
+/// False when the file holds something other than our tables.
+fn prepare_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(LOCK_WAIT_MS))
+    let _ = db.query("PRAGMA journal_mode=WAL")?
+    // A crash can lose the last moments of a local log view, never damage the file.
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let version = first_int(db.query("PRAGMA user_version")?)
+    if version == SCHEMA_VERSION { return true }
+    if version != 0 || first_int(db.query("SELECT count(*) FROM sqlite_schema")?) != 0 { return false }
+    let _ = db.exec("BEGIN IMMEDIATE; $SCHEMA PRAGMA user_version=$SCHEMA_VERSION; COMMIT")?
+    true
+}
+
+/// Reads what the writer keeps in memory.
+fn load_state(mut db: bsqlite.Database, mut known: std.SecureMap<u64, i64>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, fingerprint FROM resources")?
+    for i in 0..rows.len() {
+        if rows.cell(i, 0) is .Some(id) { if rows.cell(i, 1) is .Some(print) { known.insert((print.as_i64() ?? 0).to_u64(), id.as_i64() ?? 0) } }
+    }
+    first_int(db.query("SELECT coalesce(max(id),0) FROM logs")?).to_u64() + 1
+}
+
+fn Disk.start(move db: bsqlite.Database, path: str, key: std.crypto.SipKey) -> Disk needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let known: std.SecureMap<u64, i64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => { bsqlite.Database.close(move db); fail StoreError { reason: "the system gave no random numbers" } }
+    }
+    // Zero stands for a file that is not ours: IDs start at 1.
+    let next_id = try { if prepare_schema(mut db)? { load_state(mut db, mut known)? } else { 0 } } catch {
+        e => { bsqlite.Database.close(move db); fail broken(e) }
+    }
+    if next_id == 0 {
+        bsqlite.Database.close(move db)
+        fail StoreError { reason: "the file is not a blood-lens database of version $SCHEMA_VERSION" }
+    }
+    Disk { db: move db, next_id, resources: move known, path: path.clone(), key }
+}
+
+/// Telemetry is untrusted, so bsqlite must not hash it with its fixed default key.
+fn hash_key() -> std.crypto.SipKey needs { std.sys.Random } fails { StoreError } {
+    std.crypto.SipKey.random() catch { _ => fail StoreError { reason: "the system gave no random numbers" } }
+}
+
+/// Opens or creates a database for writing.
+pub fn Disk.open(path: str) -> Disk needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let key = hash_key()?
+    let db = bsqlite.Database.open_rw_with_key(path, key) catch { e => fail broken(e) }
+    Disk.start(move db, path, key)?
+}
+
+/// A database that lives in memory only, for tests.
+pub fn Disk.open_memory() -> Disk needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch { e => fail broken(e) }
+    Disk.start(move db, "", hash_key()?)?
+}
+
+pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
+    let Disk { db, .. } = move d
+    bsqlite.Database.close(move db)
+}
+
+/// The ID the next log will get.
+pub fn Disk.next_id(d: Disk) -> u64 { d.next_id }
+
+/// What one batch adds to a trace.
+struct Delta {
+    trace: lens.core.TraceId
+    resource: i64
+    root_name: str = ""
+    has_root: bool = false
+    start_ns: u64
+    end_ns: u64
+    spans: i64 = 0
+    error_spans: i64 = 0
+    logs: i64 = 0
+    error_logs: i64 = 0
+}
+
+/// Adds `next` to `into`, which is the same trace. Mirrors `UPSERT_TRACE`.
+fn merge(mut into: Delta, move next: Delta) {
+    if next.has_root || (!into.has_root && into.root_name == "") {
+        into.root_name = next.root_name.clone()
+        into.resource = next.resource
+    }
+    into.has_root = into.has_root || next.has_root
+    if into.spans == 0 && next.spans > 0 { into.start_ns = next.start_ns; into.end_ns = next.end_ns }
+    else if !(into.spans > 0 && next.spans == 0) {
+        into.start_ns = std.num.min(into.start_ns, next.start_ns)
+        into.end_ns = std.num.max(into.end_ns, next.end_ns)
+    }
+    into.spans += next.spans
+    into.error_spans += next.error_spans
+    into.logs += next.logs
+    into.error_logs += next.error_logs
+}
+
+fn resource_id(mut db: bsqlite.Database, mut known: std.SecureMap<u64, i64>, r: lens.core.Resource) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let print = r.fingerprint()
+    if known.get_cloned(print) is .Some(id) { return id }
+    let _ = db.exec_params("INSERT INTO resources(fingerprint,service,instance,environment,attributes) VALUES(?1,?2,?3,?4,?5)", [bsqlite.OwnedVal.Int(print.to_i64()), text(r.service), text(r.instance), text(r.environment), text(r.attributes)])?
+    let id = db.last_insert_rowid()
+    known.insert(print, id)
+    id
+}
+
+fn write_logs(mut db: bsqlite.Database, batches: [lens.core.Batch], ids: [i64], first_id: u64, mut deltas: Vec<Delta>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(INSERT_LOG)?
+    let wrote = try {
+        let id = first_id
+        let g: u64 = 0
+        for batch in batches {
+            for group in batch.groups {
+                for log in group.logs {
+                    st.bind(1, ns(id))?
+                    st.bind(2, ns(log.time_ns))?
+                    st.bind(3, ns(log.observed_ns))?
+                    st.bind(4, .Int(ids[g]))?
+                    st.bind(5, .Int(log.severity.to_i64()))?
+                    st.bind(6, text(log.severity_text))?
+                    st.bind(7, text(log.body))?
+                    st.bind(8, trace_val(log.trace))?
+                    st.bind(9, span_val(log.span))?
+                    st.bind(10, .Int(log.signature.to_i64()))?
+                    st.bind(11, text(log.attributes))?
+                    st.bind(12, .Int(log.source.code()))?
+                    let _ = st.step(mut db)?
+                    st.reset(mut db)?
+                    if !log.trace.is_none() {
+                        let error: i64 = if log.severity >= lens.core.ERROR { 1 } else { 0 }
+                        deltas.push(Delta { trace: log.trace, resource: ids[g], start_ns: log.time_ns, end_ns: log.time_ns, logs: 1, error_logs: error })
+                    }
+                    id += 1
+                }
+                g += 1
+            }
+        }
+    }
+    end(move st, mut db)?
+    wrote?
+}
+
+fn write_spans(mut db: bsqlite.Database, batches: [lens.core.Batch], ids: [i64], mut deltas: Vec<Delta>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(INSERT_SPAN)?
+    let wrote = try {
+        let g: u64 = 0
+        for batch in batches {
+            for group in batch.groups {
+                for span in group.spans {
+                    st.bind(1, trace_val(span.trace))?
+                    st.bind(2, span_val(span.span))?
+                    st.bind(3, span_val(span.parent))?
+                    st.bind(4, .Int(ids[g]))?
+                    st.bind(5, text(span.scope))?
+                    st.bind(6, text(span.name))?
+                    st.bind(7, .Int(span.kind.to_i64()))?
+                    st.bind(8, ns(span.start_ns))?
+                    st.bind(9, ns(span.end_ns))?
+                    st.bind(10, .Int(span.status.code()))?
+                    st.bind(11, text(span.status_message))?
+                    st.bind(12, .Int(span.flags.to_i64()))?
+                    st.bind(13, text(span.attributes))?
+                    st.bind(14, text(span.events))?
+                    st.bind(15, text(span.links))?
+                    let before = db.total_changes()
+                    let _ = st.step(mut db)?
+                    st.reset(mut db)?
+                    // A span we already have adds nothing to its trace.
+                    if db.total_changes() == before { continue }
+                    let root = span.parent.is_none()
+                    deltas.push(Delta {
+                        trace: span.trace, resource: ids[g], root_name: if root { span.name.clone() } else { "" }, has_root: root
+                        start_ns: span.start_ns, end_ns: std.num.max(span.start_ns, span.end_ns), spans: 1
+                        error_spans: if span.status == .Error { 1 } else { 0 }
+                    })
+                }
+                g += 1
+            }
+        }
+    }
+    end(move st, mut db)?
+    wrote?
+}
+
+fn write_traces(mut db: bsqlite.Database, move deltas: Vec<Delta>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if deltas.is_empty() { return }
+    deltas.sort_by() { (a: Delta, b: Delta) -> Ordering => match a.trace.hi.cmp(b.trace.hi) { .Equal => a.trace.lo.cmp(b.trace.lo), other => other } }
+    let merged: Vec<Delta> = []
+    for d in move deltas {
+        let last = merged.len()
+        if last > 0 { if merged[last - 1].trace == d.trace { merge(mut merged[last - 1], move d); continue } }
+        merged.push(move d)
+    }
+    let st = db.prepare(UPSERT_TRACE)?
+    let wrote = try {
+        for d in merged {
+            st.bind(1, trace_val(d.trace))?
+            st.bind(2, text(d.root_name))?
+            st.bind(3, .Int(d.resource))?
+            st.bind(4, .Int(if d.has_root { 1 } else { 0 }))?
+            st.bind(5, ns(d.start_ns))?
+            st.bind(6, ns(d.end_ns))?
+            st.bind(7, .Int(d.spans))?
+            st.bind(8, .Int(d.error_spans))?
+            st.bind(9, .Int(d.logs))?
+            st.bind(10, .Int(d.error_logs))?
+            let _ = st.step(mut db)?
+            st.reset(mut db)?
+        }
+    }
+    end(move st, mut db)?
+    wrote?
+}
+
+/// Adds to the running totals that the service list shows.
+fn write_totals(mut db: bsqlite.Database, batches: [lens.core.Batch], ids: [i64]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g: u64 = 0
+    for batch in batches {
+        for group in batch.groups {
+            let last: u64 = 0
+            let error_logs: i64 = 0
+            let error_spans: i64 = 0
+            for log in group.logs {
+                last = std.num.max(last, log.time_ns)
+                if log.severity >= lens.core.ERROR { error_logs += 1 }
+            }
+            for span in group.spans {
+                last = std.num.max(last, span.end_ns)
+                if span.status == .Error { error_spans += 1 }
+            }
+            let _ = db.exec_params("UPDATE resources SET logs=logs+?2, error_logs=error_logs+?3, spans=spans+?4, error_spans=error_spans+?5, last_ns=max(last_ns,?6) WHERE id=?1", [bsqlite.OwnedVal.Int(ids[g]), .Int(group.logs.len().to_i64()), .Int(error_logs), .Int(group.spans.len().to_i64()), .Int(error_spans), ns(last)])?
+            g += 1
+        }
+    }
+}
+
+/// Notes that something failed.
+fn Disk.failed(mut d: Disk, e: bsqlite.Error) -> StoreError { d.stale = true; broken(e) }
+
+/// Starts over after a failure, before anything else is written. A connection that met a full disk
+/// refuses everything from then on, even when there is room again.
+fn Disk.recover(mut d: Disk) needs { std.sys.Fs } fails { StoreError } {
+    if !d.stale { return }
+    if d.path != "" {
+        let fresh = bsqlite.Database.open_rw_with_key(d.path, d.key) catch { e => fail broken(e) }
+        bsqlite.Database.close(std.mem.replace(mut d.db, move fresh))
+    }
+    d.resources.clear()
+    let ours = prepare_schema(mut d.db) catch { e => fail broken(e) }
+    if !ours { fail StoreError { reason: "the file was replaced by another database" } }
+    let next_id = load_state(mut d.db, mut d.resources) catch { e => fail broken(e) }
+    // A commit that reported a failure may have reached the disk all the same.
+    d.next_id = std.num.max(d.next_id, next_id)
+    d.stale = false
+}
+
+/// Writes batches in one transaction: all of it is stored or none. Returns the ID of the first
+/// log; the rest follow in order.
+pub fn Disk.write(mut d: Disk, batches: [lens.core.Batch]) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let first_id = d.next_id
+    let count: u64 = 0
+    let spans: u64 = 0
+    for batch in batches { for group in batch.groups { count += group.logs.len(); spans += group.spans.len() } }
+    if count + spans == 0 { return first_id }
+    d.recover()?
+    let done = try {
+        let _ = d.db.exec("BEGIN IMMEDIATE")?
+        let ids: Vec<i64> = []
+        for batch in batches { for group in batch.groups { ids.push(resource_id(mut d.db, mut d.resources, group.resource)?) } }
+        let deltas: Vec<Delta> = []
+        if count > 0 { write_logs(mut d.db, batches, ids, first_id, mut deltas)? }
+        if spans > 0 { write_spans(mut d.db, batches, ids, mut deltas)? }
+        write_traces(mut d.db, move deltas)?
+        write_totals(mut d.db, batches, ids)?
+        let _ = d.db.exec("COMMIT")?
+    }
+    settle(mut d.db, move done) catch { e => fail d.failed(e) }
+    d.next_id += count
+    first_id
+}

@@ -1,0 +1,10 @@
+/// Two-tier telemetry store: a bounded in-memory ring for live views, and SQLite for history.
+Package {
+    name: "lens.store"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "lens.core" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

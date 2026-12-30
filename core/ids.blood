@@ -1,0 +1,85 @@
+/// Trace and span identifiers.
+namespace lens.core
+
+/// A trace ID as two big-endian halves. All zeros means "no trace", as in the W3C format.
+@derive(Copy, Eq, Hash, Show)
+pub struct TraceId { pub hi: u64 = 0, pub lo: u64 = 0 }
+
+/// A span ID as a big-endian integer. Zero means "no span".
+@derive(Copy, Eq, Hash, Show)
+pub struct SpanId { pub value: u64 = 0 }
+
+fn be64(bytes: [u8], from: u64) -> u64 {
+    let out: u64 = 0
+    for i in from..from + 8 { out = (out << 8) | bytes[i].to_u64() }
+    out
+}
+
+/// Reads exactly `text.len()` hex digits, up to 16 of them.
+fn hex64(text: [u8]) -> Option<u64> {
+    let out: u64 = 0
+    for b in text {
+        let .Some(nibble) = std.enc.hex_nibble(b) else { return .None }
+        out = (out << 4) | nibble.to_u64()
+    }
+    .Some(out)
+}
+
+fn push_be64(mut out: Vec<u8>, value: u64) {
+    for i in 0..8 { out.push((value >> (56 - i * 8)).to_u8()) }
+}
+
+pub fn TraceId.is_none(id: TraceId) -> bool { id.hi == 0 && id.lo == 0 }
+
+/// Reads the 16 wire bytes. Any other length is `.None`.
+pub fn TraceId.from_bytes(bytes: [u8]) -> Option<TraceId> {
+    if bytes.len() != 16 { return .None }
+    .Some(TraceId { hi: be64(bytes, 0), lo: be64(bytes, 8) })
+}
+
+/// Reads 32 hex digits of either case.
+pub fn TraceId.from_hex(text: [u8]) -> Option<TraceId> {
+    if text.len() != 32 { return .None }
+    match (hex64(text[0..16]), hex64(text[16..32])) {
+        (.Some(hi), .Some(lo)) => .Some(TraceId { hi, lo })
+        _ => .None
+    }
+}
+
+pub fn TraceId.to_hex(id: TraceId) -> str {
+    let out = std.text.fmt_hex_u64(id.hi, 16)
+    out.push(std.text.fmt_hex_u64(id.lo, 16))
+    out
+}
+
+/// The 16 bytes stored as a database key.
+pub fn TraceId.to_bytes(id: TraceId) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    push_be64(mut out, id.hi)
+    push_be64(mut out, id.lo)
+    out
+}
+
+pub fn SpanId.is_none(id: SpanId) -> bool { id.value == 0 }
+
+/// Reads the 8 wire bytes. Any other length is `.None`.
+pub fn SpanId.from_bytes(bytes: [u8]) -> Option<SpanId> {
+    if bytes.len() != 8 { return .None }
+    .Some(SpanId { value: be64(bytes, 0) })
+}
+
+/// Reads 16 hex digits of either case.
+pub fn SpanId.from_hex(text: [u8]) -> Option<SpanId> {
+    if text.len() != 16 { return .None }
+    let .Some(value) = hex64(text) else { return .None }
+    .Some(SpanId { value })
+}
+
+pub fn SpanId.to_hex(id: SpanId) -> str { std.text.fmt_hex_u64(id.value, 16) }
+
+/// The 8 bytes stored as a database key.
+pub fn SpanId.to_bytes(id: SpanId) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    push_be64(mut out, id.value)
+    out
+}

@@ -1,0 +1,65 @@
+/// Reads logs from standard input or from a command that this program starts.
+namespace lens.ingest
+
+const CHUNK: u64 = 65_536
+
+fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+/// Queues what the feed completed and passes the raw bytes on, as `tee` does. Returns `false` once
+/// the queue is closed.
+fn forward(mut f: LineFeed, rx: lens.core.Redactor, chunk: [u8], echo: bool) -> bool needs { Intake, std.sys.Clock, std.sys.Stdio } {
+    // Output that nobody reads any more is no reason to stop collecting.
+    if echo { std.sys.Stdio.write_out(chunk) ?? () }
+    let batch = f.push(rx, chunk, wall_ns())
+    batch.len() == 0 || Intake.put(move batch)
+}
+
+fn flush_last(mut f: LineFeed, rx: lens.core.Redactor) needs { Intake, std.sys.Clock } {
+    let batch = f.finish(rx, wall_ns())
+    if batch.len() > 0 { let _ = Intake.put(move batch) }
+}
+
+/// Reads standard input until it ends. With `echo`, every byte also goes to standard output.
+pub fn read_stdin(rx: lens.core.Redactor, service: str, echo: bool) needs { Intake, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let feed = LineFeed.new(.Pipe, service)
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk, CHUNK)? == 0 { break }
+        if !forward(mut feed, rx, chunk, echo) { return }
+    }
+    flush_last(mut feed, rx)
+}
+
+/// A command to run and collect from.
+pub struct Wrapped {
+    pub service: str
+    pub program: str
+    pub args: Vec<str>
+    /// Pass its output on to this terminal.
+    pub echo: bool = true
+    /// Let it read from this terminal.
+    pub keys: bool = true
+}
+
+/// Runs a command, collects what it prints, and returns how it ended. Its output and errors share
+/// one pipe, which keeps their lines in order. It stays in this terminal's process group, so Ctrl-C
+/// reaches it directly. `pid` is set once it runs, for passing on other signals.
+pub fn run_wrapped(rx: lens.core.Redactor, w: Wrapped, pid: std.sync.Atomic<u32>) -> std.sys.Exit needs { Intake, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(w.program)
+    for a in w.args { cmd.args.push(a.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: if w.keys { .Inherit } else { .Null }, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: true })?
+    pid.store(child.pid(), .Release)
+    let feed = LineFeed.new(.Wrap, w.service)
+    let chunk = std.bytes.Bytes.new()
+    let read = try {
+        while true {
+            chunk.clear()
+            if child.read_stdout_some(mut chunk)? == 0 { break }
+            if !forward(mut feed, rx, chunk, w.echo) { break }
+        }
+    }
+    flush_last(mut feed, rx)
+    if read is .Err(e) { std.sys.IoChild.abort(move child); fail e }
+    std.sys.IoChild.wait(move child)?
+}

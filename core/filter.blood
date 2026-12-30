@@ -1,0 +1,404 @@
+/// The query language of the search bar, the command line and MCP.
+///
+/// ```text
+/// timeout                 a word starting with "timeout", in the message or an attribute value
+/// "connection reset"      these words in a row
+/// /time.?out/i            a regular expression, which also finds text inside words
+/// level>=warn  service:checkout  trace:5b8e…  span:eee1…
+/// @http.status_code>=500  @user.id=7  @retry  (the last means "has this attribute")
+/// a b   a OR b   -a   (a OR b) c
+/// ```
+namespace lens.core
+
+@derive(Copy, Eq, Show)
+pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
+
+/// Why a query was refused, and where.
+@derive(Eq, Show)
+pub struct BadQuery { pub at: u64, pub reason: str }
+
+/// Children are indexes into `Filter.nodes`.
+enum Node {
+    All
+    Not(u64)
+    And(u64, u64)
+    Or(u64, u64)
+    Level { lo: u8, hi: u8 }
+    Service(str)
+    Trace(TraceId)
+    Span(SpanId)
+    Attr { key: str, op: Op, text: str, number: Option<f64> }
+    Has(str)
+    Words(Phrase)
+    Pattern(regex.Matcher)
+}
+
+/// A parsed query. Parse once and test many logs.
+pub struct Filter {
+    priv nodes: Vec<Node>
+    priv root: u64
+    priv chars: WordChars
+}
+
+/// What a filter looks at. Borrowed, so nothing is copied to test a stored row.
+pub struct Candidate {
+    pub service: view str
+    pub severity: u8
+    pub trace: TraceId
+    pub span: SpanId
+    pub body: view str
+    /// The flat JSON object in `Log.attributes`.
+    pub attributes: view str
+}
+
+pub fn Log.candidate(log: Log, service: str) -> Candidate from { log, service } {
+    Candidate { service, severity: log.severity, trace: log.trace, span: log.span, body: log.body, attributes: log.attributes }
+}
+
+struct Parser {
+    text: str
+    at: u64 = 0
+    depth: u64 = 0
+    nodes: Vec<Node> = []
+    chars: WordChars
+}
+
+/// Deeper nesting is refused so that a query cannot exhaust the stack.
+const MAX_NESTING: u64 = 64
+
+fn Parser.add(mut p: Parser, move n: Node) -> u64 {
+    p.nodes.push(move n)
+    p.nodes.len() - 1
+}
+
+fn Parser.peek(p: Parser) -> u8 { if p.at < p.text.len() { p.text.byte(p.at) } else { 0 } }
+
+fn Parser.skip_space(mut p: Parser) { while p.at < p.text.len() && std.text.is_ascii_space(p.text.byte(p.at)) { p.at += 1 } }
+
+/// Consumes an upper-case keyword that stands alone.
+fn Parser.keyword(mut p: Parser, word: str) -> bool {
+    if !std.text.matches_at(p.text, p.at, word) { return false }
+    let end = p.at + word.len()
+    if end < p.text.len() {
+        let next = p.text.byte(end)
+        if !std.text.is_ascii_space(next) && next != '(' && next != ')' { return false }
+    }
+    p.at = end
+    p.skip_space()
+    true
+}
+
+fn Parser.any(mut p: Parser) -> u64 fails { BadQuery } {
+    let left = p.all()?
+    while p.keyword("OR") {
+        let right = p.all()?
+        left = p.add(.Or(left, right))
+    }
+    left
+}
+
+fn Parser.all(mut p: Parser) -> u64 fails { BadQuery } {
+    let left = p.one()?
+    while true {
+        p.skip_space()
+        if p.at >= p.text.len() || p.peek() == ')' { return left }
+        let mark = p.at
+        if p.keyword("OR") { p.at = mark; return left }
+        let _ = p.keyword("AND")
+        let right = p.one()?
+        left = p.add(.And(left, right))
+    }
+    left
+}
+
+fn Parser.one(mut p: Parser) -> u64 fails { BadQuery } {
+    p.skip_space()
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail BadQuery { at: p.at, reason: "the query is nested too deeply" } }
+    let from = p.at
+    let negated = p.keyword("NOT")
+    if !negated && (p.peek() == '-' || p.peek() == '!') { p.at += 1; negated = true }
+    let out = if negated {
+        let inner = p.one()?
+        p.add(.Not(inner))
+    } else if p.peek() == '(' {
+        p.at += 1
+        let inner = p.any()?
+        p.skip_space()
+        if p.peek() != ')' { fail BadQuery { at: from, reason: "this ( is never closed" } }
+        p.at += 1
+        inner
+    } else {
+        p.term()?
+    }
+    p.depth -= 1
+    out
+}
+
+/// Reads a value up to a space or `)`, or a quoted string with `\"` and `\\` escapes.
+fn Parser.value(mut p: Parser) -> str fails { BadQuery } {
+    let from = p.at
+    if p.peek() != '"' {
+        while p.at < p.text.len() && !std.text.is_ascii_space(p.text.byte(p.at)) && p.text.byte(p.at) != ')' { p.at += 1 }
+        return p.text[from..p.at].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    p.at += 1
+    while p.at < p.text.len() {
+        let b = p.text.byte(p.at)
+        p.at += 1
+        if b == '"' { return std.bytes.Bytes.into_str_lossy(move out) }
+        if b == '\\' && (p.peek() == '"' || p.peek() == '\\') {
+            out.push_byte(p.peek())
+            p.at += 1
+            continue
+        }
+        out.push_byte(b)
+    }
+    fail BadQuery { at: from, reason: "this quote is never closed" }
+}
+
+fn Parser.op(mut p: Parser) -> Option<Op> {
+    let (op, width) = match (p.peek(), if p.at + 1 < p.text.len() { p.text.byte(p.at + 1) } else { 0 }) {
+        ('!', '=') => (Op.Ne, 2u64)
+        ('>', '=') => (Op.Ge, 2u64)
+        ('<', '=') => (Op.Le, 2u64)
+        ('>', _) => (Op.Gt, 1u64)
+        ('<', _) => (Op.Lt, 1u64)
+        (':', _) | ('=', _) => (Op.Eq, 1u64)
+        _ => return .None
+    }
+    p.at += width
+    .Some(op)
+}
+
+fn negate_if(mut p: Parser, node: u64, negated: bool) -> u64 { if negated { p.add(.Not(node)) } else { node } }
+
+/// `.None` when the text at the cursor is not a field test, which leaves the cursor in place.
+fn Parser.field(mut p: Parser) -> Option<u64> fails { BadQuery } {
+    let from = p.at
+    while std.text.is_ascii_alpha(p.peek()) { p.at += 1 }
+    let written = p.text[from..p.at].clone()
+    let name = std.text.ascii_lower_str(written)
+    let known = match name { "level" | "service" | "trace" | "span" => true, _ => false }
+    let value_at = p.at
+    let op: Option<Op> = if known { p.op() } else { .None }
+    let .Some(cmp) = op else { p.at = from; return .None }
+    let value_from = p.at
+    let value = p.value()?
+    if value == "" { fail BadQuery { at: value_from, reason: "$name needs a value" } }
+    if name == "level" {
+        let .Some(n) = severity_from_name(value) else { fail BadQuery { at: value_from, reason: "$value is not a level: use trace, debug, info, warn, error or fatal" } }
+        let lo = (n - 1) / 4 * 4 + 1
+        let hi = lo + 3
+        return .Some(match cmp {
+            .Eq => p.add(.Level { lo, hi })
+            .Ne => { let same = p.add(.Level { lo, hi }); p.add(.Not(same)) }
+            .Lt => p.add(.Level { lo: 1, hi: lo - 1 })
+            .Le => p.add(.Level { lo: 1, hi })
+            .Gt => p.add(.Level { lo: hi + 1, hi: 24 })
+            .Ge => p.add(.Level { lo, hi: 24 })
+        })
+    }
+    if !(cmp == .Eq || cmp == .Ne) { fail BadQuery { at: value_at, reason: "$name can only be compared with = or !=" } }
+    let node = match name {
+        "service" => p.add(.Service(move value))
+        "trace" => {
+            let .Some(id) = TraceId.from_hex(value) else { fail BadQuery { at: value_from, reason: "a trace ID is 32 hex digits" } }
+            // Zero is how a record says it has no trace, not a trace to look for.
+            if id.is_none() { fail BadQuery { at: value_from, reason: "an all-zero trace ID is not valid" } }
+            p.add(.Trace(id))
+        }
+        _ => {
+            let .Some(id) = SpanId.from_hex(value) else { fail BadQuery { at: value_from, reason: "a span ID is 16 hex digits" } }
+            if id.is_none() { fail BadQuery { at: value_from, reason: "an all-zero span ID is not valid" } }
+            p.add(.Span(id))
+        }
+    }
+    .Some(negate_if(mut p, node, cmp == .Ne))
+}
+
+fn number_in(text: str) -> Option<f64> {
+    let n = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    .Some(n)
+}
+
+fn Parser.attribute(mut p: Parser) -> u64 fails { BadQuery } {
+    let from = p.at
+    p.at += 1
+    let key = if p.peek() == '"' { p.value()? } else {
+        let start = p.at
+        while p.at < p.text.len() {
+            let b = p.text.byte(p.at)
+            if std.text.is_ascii_space(b) || b == ':' || b == '=' || b == '!' || b == '<' || b == '>' || b == ')' { break }
+            p.at += 1
+        }
+        p.text[start..p.at].clone()
+    }
+    if key == "" { fail BadQuery { at: from, reason: "@ needs an attribute name" } }
+    let .Some(op) = p.op() else { return p.add(.Has(move key)) }
+    let text = p.value()?
+    let number = number_in(text)
+    if number.is_none() && !(op == .Eq || op == .Ne) { fail BadQuery { at: from, reason: "< and > need a number" } }
+    if op != .Ne { return p.add(.Attr { key: move key, op, text: move text, number }) }
+    let same = p.add(.Attr { key: move key, op: .Eq, text: move text, number })
+    p.add(.Not(same))
+}
+
+/// Finds the `/` that ends a pattern: one followed by a space, `)`, the end, or an `i` flag and one
+/// of those. A path such as `/api/users` has none and is read as words.
+fn Parser.pattern_end(p: Parser) -> Option<(u64, bool)> {
+    let at = p.at + 1
+    while at < p.text.len() {
+        let b = p.text.byte(at)
+        if b == '\\' { at += 2; continue }
+        if b == '/' && at > p.at + 1 {
+            let flag = at + 1 < p.text.len() && p.text.byte(at + 1) == 'i'
+            let next = at + if flag { 2u64 } else { 1u64 }
+            if next >= p.text.len() || std.text.is_ascii_space(p.text.byte(next)) || p.text.byte(next) == ')' { return .Some((at, flag)) }
+        }
+        at += 1
+    }
+    .None
+}
+
+fn Parser.term(mut p: Parser) -> u64 fails { BadQuery } {
+    let from = p.at
+    if from >= p.text.len() { fail BadQuery { at: from, reason: "something is missing at the end" } }
+    let first = p.peek()
+    if first == ')' { fail BadQuery { at: from, reason: "this ) was never opened" } }
+    if first == '@' { return p.attribute()? }
+    if first == '/' {
+        if p.pattern_end() is .Some((end, flag)) {
+            let source = if flag { "(?i)" } else { "" }
+            let written = p.text[from + 1..end].clone()
+            source.push(written.replace("\\/", "/"))
+            let m = regex.Matcher.compile(source, .{ budget: .Runtime }) catch {
+                e => fail BadQuery { at: from, reason: "bad regular expression: ${e.why}" }
+            }
+            p.at = end + if flag { 2u64 } else { 1u64 }
+            return p.add(.Pattern(move m))
+        }
+    }
+    if p.field()? is .Some(node) { return node }
+    let quoted = first == '"'
+    let text = p.value()?
+    let words = split_words(p.chars, text)
+    if words.is_empty() { fail BadQuery { at: from, reason: "there is no word in $text: search for symbols with /.../" } }
+    p.add(.Words(Phrase { words: move words, prefix: !quoted }))
+}
+
+/// Parses a query. An empty one matches everything.
+pub fn Filter.parse(text: str) -> Filter fails { BadQuery } {
+    let p = Parser { text: text.clone(), chars: WordChars.new() }
+    p.skip_space()
+    let root = if p.at == p.text.len() { p.add(.All) } else { p.any()? }
+    p.skip_space()
+    if p.at < p.text.len() { fail BadQuery { at: p.at, reason: "this ) was never opened" } }
+    let Parser { nodes, chars, .. } = move p
+    Filter { nodes: move nodes, root, chars: move chars }
+}
+
+fn compare(a: f64, op: Op, b: f64) -> bool {
+    match op { .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b, .Gt => a > b, .Ge => a >= b }
+}
+
+/// Numbers compare as numbers even when one side was logged as text. An array matches when an
+/// element does.
+fn value_matches(v: std.json.Cursor, op: Op, text: str, number: Option<f64>) -> bool fails { std.json.Bad } {
+    match v.kind()? {
+        .Number => if number is .Some(want) { compare(v.as_f64()?, op, want) } else { false }
+        .Str => {
+            let have = v.as_str()?
+            if number is .Some(want) {
+                if number_in(have) is .Some(n) { return compare(n, op, want) }
+            }
+            op == .Eq && std.text.eq_fold(have, text)
+        }
+        .Bool => op == .Eq && text == (if v.as_bool()? { "true" } else { "false" })
+        .Null => op == .Eq && text == "null"
+        .Array => {
+            let items = v
+            while items.next_elem()? is .Some(item) { if value_matches(item, op, text, number)? { return true } }
+            false
+        }
+        .Object => false
+    }
+}
+
+/// Runs `hit` on the text of each attribute value until one passes. Only values are searched:
+/// keys have `@key`.
+fn any_value(attributes: str, hit: view str -> bool from { hit }) -> bool {
+    let c = std.json.Cursor.new(attributes)
+    try {
+        while c.next_field()? is .Some(f) {
+            let text = if f.value.kind()? == .Str { f.value.as_str()? } else { std.text.from_utf8_lossy(f.value.raw()?) }
+            if hit(text) { return true }
+        }
+        false
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn Filter.passes(f: Filter, at: u64, c: Candidate) -> bool {
+    match f.nodes[at] {
+        .All => true
+        .Not(inner) => !f.passes(inner, c)
+        .And(a, b) => f.passes(a, c) && f.passes(b, c)
+        .Or(a, b) => f.passes(a, c) || f.passes(b, c)
+        .Level { lo, hi } => c.severity >= lo && c.severity <= hi
+        .Service(name) => std.text.eq_fold(c.service, name)
+        .Trace(id) => c.trace == id
+        .Span(id) => c.span == id
+        .Has(key) => try { std.json.Cursor.new(c.attributes).get_field(key)?.is_some() } catch { std.json.Bad { .. } => false }
+        .Attr { key, op, text, number } => try {
+            if std.json.Cursor.new(c.attributes).get_field(key)? is .Some(v) { value_matches(v, op, text, number)? } else { false }
+        } catch { std.json.Bad { .. } => false }
+        .Words(phrase) => phrase_in(f.chars, c.body, phrase) || any_value(c.attributes) { text => phrase_in(f.chars, text, phrase) }
+        .Pattern(m) => m.is_match_bytes_at(c.body, 0) || any_value(c.attributes) { text => m.is_match_bytes_at(text, 0) }
+    }
+}
+
+pub fn Filter.matches(f: Filter, c: Candidate) -> bool { f.passes(f.root, c) }
+
+/// Conditions that every match meets, for a store to narrow its search with. They are necessary,
+/// never sufficient: rows found this way still need `matches`.
+@derive(Eq, Show, std.Default)
+pub struct Bounds {
+    pub severity_lo: u8 = 0
+    pub severity_hi: u8 = 24
+    pub trace: Option<TraceId> = .None
+    pub span: Option<SpanId> = .None
+    pub service: Option<str> = .None
+    /// An FTS5 query over `body` and the attribute values.
+    pub fts: Option<str> = .None
+}
+
+fn Filter.narrow(f: Filter, at: u64, mut b: Bounds) {
+    match f.nodes[at] {
+        .And(x, y) => { f.narrow(x, mut b); f.narrow(y, mut b) }
+        .Level { lo, hi } => {
+            b.severity_lo = std.num.max(b.severity_lo, lo)
+            b.severity_hi = std.num.min(b.severity_hi, hi)
+        }
+        .Trace(id) => b.trace = .Some(id)
+        .Span(id) => b.span = .Some(id)
+        .Service(name) => b.service = .Some(name.clone())
+        .Words(phrase) => if phrase_query(phrase) is .Some(query) {
+            b.fts = match b.fts { .Some(before) => .Some("$before AND $query"), .None => .Some(move query) }
+        }
+        _ => ()
+    }
+}
+
+pub fn Filter.bounds(f: Filter) -> Bounds {
+    let b = Bounds {}
+    f.narrow(f.root, mut b)
+    b
+}
+
+/// The text the full-text index stores for a log's attributes: each value on its own line.
+pub fn index_text(attributes: str) -> str {
+    let out = ""
+    let _ = any_value(attributes) { text => { if text != "" { out.push(text); out.push("\n") }; false } }
+    out
+}

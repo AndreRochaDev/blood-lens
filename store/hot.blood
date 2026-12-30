@@ -1,0 +1,190 @@
+/// The in-memory tier: the most recent logs, kept within a fixed number of bytes.
+namespace lens.store
+
+/// Stored by column, so a scan for severity or trace touches only those bytes.
+@derive(std.SoA)
+struct HotRow {
+    id: u64
+    time_ns: u64
+    observed_ns: u64
+    service: u64
+    severity: u8
+    source: lens.core.Source
+    trace: lens.core.TraceId
+    span: lens.core.SpanId
+    signature: u64
+    severity_text: str
+    body: str
+    attributes: str
+}
+
+/// The fixed part of a row: its columns, without the text they point to.
+const ROW_BYTES: u64 = 160
+
+/// Rows live in a ring: `head` is the oldest and `count` follow it, wrapping at the end.
+pub struct Hot {
+    priv rows: HotRow.SoA
+    priv head: u64
+    priv count: u64
+    priv bytes: u64
+    priv max_bytes: u64
+    priv services: Vec<str>
+    priv evicted: u64
+}
+
+pub fn Hot.new(max_bytes: u64) -> Hot {
+    Hot { rows: HotRow.SoA.new(), head: 0, count: 0, bytes: 0, max_bytes, services: [], evicted: 0 }
+}
+
+pub fn Hot.len(h: Hot) -> u64 { h.count }
+
+/// Bytes in use, counting text and columns.
+pub fn Hot.bytes(h: Hot) -> u64 { h.bytes }
+
+/// Rows dropped so far to stay within the limit.
+pub fn Hot.evicted(h: Hot) -> u64 { h.evicted }
+
+fn text_bytes(row: HotRow) -> u64 { row.severity_text.len() + row.body.len() + row.attributes.len() }
+
+/// Empties a slot and returns what was in it.
+fn Hot.take(mut h: Hot, slot: u64) -> HotRow {
+    HotRow {
+        id: h.rows.id[slot]
+        time_ns: h.rows.time_ns[slot]
+        observed_ns: h.rows.observed_ns[slot]
+        service: h.rows.service[slot]
+        severity: h.rows.severity[slot]
+        source: h.rows.source[slot]
+        trace: h.rows.trace[slot]
+        span: h.rows.span[slot]
+        signature: h.rows.signature[slot]
+        severity_text: std.mem.take(mut h.rows.severity_text[slot])
+        body: std.mem.take(mut h.rows.body[slot])
+        attributes: std.mem.take(mut h.rows.attributes[slot])
+    }
+}
+
+fn Hot.evict(mut h: Hot) {
+    let gone = h.take(h.head)
+    h.bytes -= ROW_BYTES + text_bytes(gone)
+    h.head = (h.head + 1) % h.rows.len()
+    h.count -= 1
+    h.evicted += 1
+}
+
+fn empty_row() -> HotRow {
+    HotRow {
+        id: 0, time_ns: 0, observed_ns: 0, service: 0, severity: 0, source: .Otlp, trace: lens.core.TraceId {}
+        span: lens.core.SpanId {}, signature: 0, severity_text: "", body: "", attributes: ""
+    }
+}
+
+/// Makes room for a quarter more rows, so that growing stays cheap per row.
+fn Hot.grow(mut h: Hot) {
+    let size = h.rows.len()
+    let bigger = size + std.num.max(size / 4, 256)
+    let next = HotRow.SoA.with_capacity(bigger)
+    for i in 0..h.count { next.push(h.take((h.head + i) % size)) }
+    while next.len() < bigger { next.push(empty_row()) }
+    h.rows = move next
+    h.head = 0
+}
+
+fn Hot.service_id(mut h: Hot, name: str) -> u64 {
+    for i in 0..h.services.len() { if h.services[i] == name { return i } }
+    h.services.push(name.clone())
+    h.services.len() - 1
+}
+
+/// Adds a log, dropping the oldest ones if it does not fit. Answers `false` for a log larger than
+/// the whole ring, which is not kept. IDs must increase.
+pub fn Hot.push(mut h: Hot, id: u64, service: str, move log: lens.core.Log) -> bool {
+    let lens.core.Log { time_ns, observed_ns, severity, severity_text, body, trace, span, attributes, signature, source } = move log
+    let name = h.service_id(service)
+    let row = HotRow { id, time_ns, observed_ns, service: name, severity, source, trace, span, signature, severity_text, body, attributes }
+    let size = ROW_BYTES + text_bytes(row)
+    while h.count > 0 && h.bytes + size > h.max_bytes { h.evict() }
+    if size > h.max_bytes { h.evicted += 1; return false }
+    if h.count == h.rows.len() { h.grow() }
+    let slot = (h.head + h.count) % h.rows.len()
+    h.rows.set(slot, move row) catch { NotFound { .. } => return false }
+    h.count += 1
+    h.bytes += size
+    true
+}
+
+fn Hot.row(h: Hot, slot: u64) -> Row {
+    Row {
+        id: h.rows.id[slot]
+        service: h.services[h.rows.service[slot]].clone()
+        log: lens.core.Log {
+            time_ns: h.rows.time_ns[slot]
+            observed_ns: h.rows.observed_ns[slot]
+            severity: h.rows.severity[slot]
+            severity_text: h.rows.severity_text[slot].clone()
+            body: h.rows.body[slot].clone()
+            trace: h.rows.trace[slot]
+            span: h.rows.span[slot]
+            attributes: h.rows.attributes[slot].clone()
+            signature: h.rows.signature[slot]
+            source: h.rows.source[slot]
+        }
+    }
+}
+
+/// Calls `keep` with the slot of every matching log, newest first, until it answers `false`.
+fn Hot.scan(h: Hot, q: LogQuery, keep: |u64| -> bool) {
+    let b = q.filter.bounds()
+    let left = h.count
+    while left > 0 {
+        left -= 1
+        let slot = (h.head + left) % h.rows.len()
+        let severity = h.rows.severity[slot]
+        if severity < b.severity_lo || severity > b.severity_hi { continue }
+        if b.trace is .Some(id) { if h.rows.trace[slot] != id { continue } }
+        if h.rows.id[slot] <= q.after_id { break }
+        if h.rows.id[slot] >= q.before_id { continue }
+        let time = h.rows.time_ns[slot]
+        if time < q.since_ns || time > q.until_ns { continue }
+        let c = lens.core.Candidate {
+            service: h.services[h.rows.service[slot]]
+            severity
+            trace: h.rows.trace[slot]
+            span: h.rows.span[slot]
+            body: h.rows.body[slot]
+            attributes: h.rows.attributes[slot]
+        }
+        if q.filter.matches(c) && !keep(slot) { return }
+    }
+}
+
+/// The newest matching logs, newest first.
+pub fn Hot.search(h: Hot, q: LogQuery) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if q.limit > 0 { h.scan(q) { slot => out.push(h.row(slot)); out.len() < q.limit } }
+    out
+}
+
+/// The IDs of all matching logs, oldest first.
+pub fn Hot.matching(h: Hot, filter: lens.core.Filter) -> Vec<u64> {
+    let out: Vec<u64> = []
+    h.scan(LogQuery { filter: filter.clone() }) { slot => out.push(h.rows.id[slot]); true }
+    out.reverse()
+    out
+}
+
+/// The ID of the oldest log still here.
+pub fn Hot.first_id(h: Hot) -> Option<u64> { if h.count == 0 { .None } else { .Some(h.rows.id[h.head]) } }
+
+/// The log with this ID, if it is still here.
+pub fn Hot.find(h: Hot, id: u64) -> Option<Row> {
+    let lo: u64 = 0
+    let hi = h.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if h.rows.id[(h.head + mid) % h.rows.len()] < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == h.count { return .None }
+    let slot = (h.head + lo) % h.rows.len()
+    if h.rows.id[slot] == id { .Some(h.row(slot)) } else { .None }
+}

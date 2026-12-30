@@ -1,0 +1,20 @@
+namespace lens.cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let cmd = cli.parse<Cmd>(std.os.args()) catch { u => return cli.report(move u) }
+        try {
+            match cmd {
+                .Serve(a) => return serve(a)?
+                .Logs(a) => logs(a)?
+                .Traces(a) => traces(a)?
+                .Trace(a) => trace(a)?
+                .Services(from) => services(from)?
+                .Errors(a) => errors(a)?
+            }
+            0
+        } catch {
+            Stop { message } => { std.sys.Stdio.eprintln("blood-lens: $message"); 1 }
+        }
+    }
+}

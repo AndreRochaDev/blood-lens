@@ -1,0 +1,56 @@
+/// Keeps the database under its size limit by deleting the oldest telemetry.
+namespace lens.store
+
+/// The most logs, and the most traces, that one step deletes. It bounds how long the writer waits.
+const SWEEP_ROWS: u64 = 20_000
+
+/// Bytes in use. Pages freed by earlier sweeps are reused, so they do not count.
+fn used_bytes(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pages = first_int(db.query("PRAGMA page_count")?) - first_int(db.query("PRAGMA freelist_count")?)
+    std.num.max(pages, 0).to_u64() * first_int(db.query("PRAGMA page_size")?).to_u64()
+}
+
+pub fn Disk.used_bytes(mut d: Disk) -> u64 needs { std.sys.Fs } fails { StoreError } { used_bytes(mut d.db) catch { e => fail broken(e) } }
+
+fn oldest_log(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    first_int(db.query("SELECT id FROM logs ORDER BY id LIMIT 1")?).to_u64()
+}
+
+/// Deletes logs before `cut` and the indexes that only cover such logs. An index that also covers
+/// newer logs keeps its old entries until then; searches skip entries whose log is gone.
+fn drop_logs(mut db: bsqlite.Database, oldest: u64, cut: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DELETE FROM logs WHERE id < $cut")?
+    for block in oldest / BLOCK..cut / BLOCK { let _ = db.exec("DROP TABLE IF EXISTS logs_fts_$block")? }
+    let _ = db.exec("UPDATE search_index SET indexed_to=max(indexed_to, ${cut - 1})")?
+}
+
+/// Deletes the traces that started first, with all their spans, so no trace is left in part.
+fn drop_traces(mut db: bsqlite.Database, count: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let edge = db.query("SELECT start_ns FROM traces ORDER BY start_ns LIMIT 1 OFFSET ${count - 1}")?
+    let cut = bsqlite.OwnedVal.Int(first_int(edge))
+    let _ = db.exec_params("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE start_ns <= ?1)", [cut.clone()])?
+    let _ = db.exec_params("DELETE FROM traces WHERE start_ns <= ?1", [move cut])?
+}
+
+/// A twentieth of `n`, at least one, at most `SWEEP_ROWS`.
+fn share(n: u64) -> u64 { std.num.clamp(n / 20, 1, SWEEP_ROWS) }
+
+/// Deletes one step of the oldest telemetry if the database is over `max_bytes`. Returns whether it
+/// did, so that a caller can write between steps and repeat until it is small enough.
+pub fn Disk.sweep(mut d: Disk, max_bytes: u64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    d.recover()?
+    try {
+        if used_bytes(mut d.db)? <= max_bytes { return false }
+        let oldest = oldest_log(mut d.db)?
+        let traces = first_int(d.db.query("SELECT count(*) FROM traces")?).to_u64()
+        if oldest == 0 && traces == 0 { return false }
+        let _ = d.db.exec("BEGIN IMMEDIATE")?
+        let done = try {
+            if oldest > 0 { drop_logs(mut d.db, oldest, oldest + share(d.next_id - oldest))? }
+            if traces > 0 { drop_traces(mut d.db, share(traces))? }
+            let _ = d.db.exec("COMMIT")?
+        }
+        settle(mut d.db, move done)?
+        true
+    } catch { e => fail d.failed(e) }
+}

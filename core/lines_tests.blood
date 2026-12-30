@@ -1,0 +1,96 @@
+namespace lens.core
+
+const NOW: u64 = 1_800_000_000_000_000_000
+
+fn line(text: str) -> Line fails { regex.Refused } {
+    let p = LineParser.new(.Pipe)
+    p.parse(rules()?, text, NOW)
+}
+
+test "a JSON line maps well-known fields and keeps the rest" {
+    let got = line("{\"ts\":\"2026-12-30T18:00:00.5Z\",\"level\":\"warn\",\"msg\":\"slow query\",\"service\":\"api\",\"traceId\":\"5b8efff798038103d269b633813fc60c\",\"spanId\":\"eee19b7ec3c1b174\",\"db\":{\"ms\":912.50,\"password\":\"x\"},\"tags\":[1,{\"token\":\"t\"}]}")?
+    assert got.service == .Some("api")
+    assert got.log.time_ns == 1_798_653_600_500_000_000
+    assert got.log.severity == WARN
+    assert got.log.body == "slow query"
+    assert got.log.trace.to_hex() == "5b8efff798038103d269b633813fc60c"
+    assert got.log.span.to_hex() == "eee19b7ec3c1b174"
+    assert got.log.attributes == "{\"db.ms\":912.50,\"db.password\":\"[REDACTED]\",\"tags\":[1,{\"token\":\"[REDACTED]\"}]}"
+    assert got.log.source == .Pipe
+}
+
+test "the better alias wins and the other stays an attribute" {
+    let got = line("{\"logger\":\"app.db\",\"service\":\"api\",\"severity\":\"info\",\"message\":\"hi\",\"event\":\"start\"}")?
+    assert got.service == .Some("api")
+    assert got.log.body == "hi"
+    assert got.log.attributes == "{\"logger\":\"app.db\",\"event\":\"start\"}"
+}
+
+test "pino numbers and epoch times are understood" {
+    let got = line("{\"level\":50,\"time\":1767117600123,\"msg\":\"boom 7\"}")?
+    assert got.log.severity == ERROR
+    assert got.log.time_ns == 1_767_117_600_123_000_000
+    assert got.log.signature == signature("boom 9")
+}
+
+test "Elastic and Datadog nesting is understood" {
+    let elastic = line("{\"@timestamp\":\"2026-12-30T18:00:00Z\",\"log\":{\"level\":\"error\"},\"message\":\"x\",\"service\":{\"name\":\"cart\"},\"trace\":{\"id\":\"5b8efff798038103d269b633813fc60c\"}}")?
+    assert elastic.service == .Some("cart")
+    assert elastic.log.severity == ERROR
+    assert !elastic.log.trace.is_none()
+    let datadog = line("{\"message\":\"x\",\"dd\":{\"trace_id\":\"1234\",\"span_id\":\"99\"}}")?
+    assert datadog.log.trace == TraceId { hi: 0, lo: 1234 }
+    assert datadog.log.span == SpanId { value: 99 }
+}
+
+test "a value that does not fit its role stays an attribute" {
+    let got = line("{\"time\":\"yesterday\",\"level\":\"loud\",\"msg\":\"x\"}")?
+    assert got.log.time_ns == NOW
+    assert got.log.severity == 0
+    assert got.log.attributes == "{\"time\":\"yesterday\",\"level\":\"loud\"}"
+}
+
+test "plain text loses its colours and shows its level" {
+    let got = line("\u{1b}[31m2026-12-30 18:00:00 ERROR\u{1b}[0m db down trace_id=5b8efff798038103d269b633813fc60c span_id=eee19b7ec3c1b174  \r")?
+    assert got.log.body == "2026-12-30 18:00:00 ERROR db down trace_id=5b8efff798038103d269b633813fc60c span_id=eee19b7ec3c1b174"
+    assert got.log.severity == ERROR
+    assert got.log.trace.to_hex() == "5b8efff798038103d269b633813fc60c"
+    assert got.log.span.to_hex() == "eee19b7ec3c1b174"
+    assert got.log.time_ns == NOW
+}
+
+test "levels in plain text" {
+    for (text, want) in [
+        ("[info] ready", INFO)
+        ("warning: unused variable", WARN)
+        ("error[E0308]: mismatched types", ERROR)
+        ("time=now level=debug msg=x", DEBUG)
+        ("panic: runtime error", FATAL)
+        ("Traceback (most recent call last):", ERROR)
+        ("12:01 WRN slow", WARN)
+        ("no errors found, information desk", 0)
+        ("ERROR_CODE and MY_INFO", 0)
+        ("LOG rotated", 0)
+        ("", 0)
+    ] {
+        assert line(text)?.log.severity == want
+    }
+}
+
+test "broken JSON is kept as text" {
+    assert line("{\"msg\":\"cut o")?.log.body == "{\"msg\":\"cut o"
+    assert line("{} {}")?.log.body == "{} {}"
+}
+
+test "no line traps, and attributes are always valid JSON" (seed: u64, mut t: std.Tape) {
+    let p = LineParser.new(.Pipe)
+    let raw = if t.bool() { t.bytes(80) } else {
+        let base = std.bytes.of_str("{\"ts\":17,\"level\":\"warn\",\"msg\":\"a\\u00e9\",\"x\":{\"y\":[1,2,{\"z\":null}]}}")
+        let at = t.pick(base.len())
+        base[at] = t.pick(256).to_u8()
+        base
+    }
+    let got = p.parse(Redactor.off(), raw, NOW)
+    let _ = std.json.Doc.parse(got.log.attributes)?
+    std.bytes.validate_utf8(got.log.body)?
+}

@@ -1,0 +1,27 @@
+/// Questions both tiers answer the same way.
+namespace lens.store
+
+/// A stored log with its place in arrival order and the service it came from.
+@derive(Eq, Show)
+pub struct Row {
+    pub id: u64
+    pub service: str
+    pub log: lens.core.Log
+}
+
+/// Asks for the newest matching logs. Arrival order decides what is newest, so that pages stay
+/// stable while late records keep coming in.
+pub struct LogQuery {
+    pub filter: lens.core.Filter
+    pub limit: u64 = 100
+    /// Only rows that arrived before this one. Pass the last ID of a page to get the next page.
+    pub before_id: u64 = std.u64.MAX
+    /// Only rows that arrived after this one. Pass the newest ID seen to get only new rows.
+    pub after_id: u64 = 0
+    pub since_ns: u64 = 0
+    pub until_ns: u64 = std.u64.MAX
+}
+
+/// Why the database could not do what was asked.
+@derive(Eq, Show)
+pub struct StoreError { pub reason: str }

@@ -1,0 +1,103 @@
+/// The only writer of stored attributes. Redaction happens here, so no input path can skip it.
+namespace lens.core
+
+/// Attributes kept per record. More are counted, not stored.
+pub const MAX_ATTRS: u64 = 512
+
+/// The key that reports how many attributes were over `MAX_ATTRS`.
+pub const DROPPED_KEY: str = "blood_lens.dropped_attributes"
+
+/// Appends `text` as a JSON string without its secrets.
+fn put_text(rx: Redactor, text: [u8], mut out: std.bytes.Bytes) {
+    let safe = std.bytes.Bytes.with_capacity(text.len())
+    rx.push(text, mut safe)
+    std.json.push_str_bytes(mut out, safe)
+}
+
+/// JSON has no NaN or infinity, so those become strings.
+fn put_double(value: f64, mut out: std.bytes.Bytes) {
+    if value != value { out.push_str("\"NaN\""); return }
+    if value == std.f64.INFINITY { out.push_str("\"Infinity\""); return }
+    if value == -std.f64.INFINITY { out.push_str("\"-Infinity\""); return }
+    let text = ""
+    std.text.push_f64_shortest(mut text, value)
+    out.push_str(text)
+}
+
+/// Builds one flat JSON object. Nested objects become dotted keys: `enter` a key, write a value or
+/// go deeper, then `leave`. Everything under a secret name is replaced.
+pub struct AttrWriter {
+    priv out: std.bytes.Bytes
+    priv path: std.bytes.Bytes
+    /// Path length where a secret name was entered, or `MAX` when none is open.
+    priv secret_from: u64
+    priv count: u64
+    priv dropped: u64
+}
+
+pub fn AttrWriter.new() -> AttrWriter {
+    AttrWriter { out: std.bytes.Bytes.new(), path: std.bytes.Bytes.new(), secret_from: std.u64.MAX, count: 0, dropped: 0 }
+}
+
+/// Opens `key` and returns the mark that `leave` needs.
+pub fn AttrWriter.enter(mut w: AttrWriter, rx: Redactor, key: [u8]) -> u64 {
+    let mark = w.path.len()
+    if mark > 0 { w.path.push_byte('.') }
+    w.path.push_bytes(key)
+    if w.secret_from == std.u64.MAX {
+        let from: u64 = 0
+        for i in 0..=key.len() {
+            if i == key.len() || key[i] == '.' {
+                if rx.hides(key[from..i]) { w.secret_from = mark }
+                from = i + 1
+            }
+        }
+    }
+    mark
+}
+
+pub fn AttrWriter.leave(mut w: AttrWriter, mark: u64) {
+    w.path.truncate(mark)
+    if w.secret_from == mark { w.secret_from = std.u64.MAX }
+}
+
+/// Writes the open key. False means the caller must not write a value.
+fn AttrWriter.key(mut w: AttrWriter) -> bool {
+    if w.count >= MAX_ATTRS { w.dropped += 1; return false }
+    w.out.push_byte(if w.count == 0 { '{' } else { ',' })
+    w.count += 1
+    std.json.push_str_bytes(mut w.out, w.path)
+    w.out.push_byte(':')
+    if w.secret_from != std.u64.MAX {
+        std.json.push_str(mut w.out, REDACTED)
+        return false
+    }
+    true
+}
+
+pub fn AttrWriter.text(mut w: AttrWriter, rx: Redactor, value: [u8]) { if w.key() { put_text(rx, value, mut w.out) } }
+
+pub fn AttrWriter.int(mut w: AttrWriter, value: i64) { if w.key() { w.out.push_i64(value) } }
+
+pub fn AttrWriter.double(mut w: AttrWriter, value: f64) { if w.key() { put_double(value, mut w.out) } }
+
+pub fn AttrWriter.bool(mut w: AttrWriter, value: bool) { if w.key() { w.out.push_str(if value { "true" } else { "false" }) } }
+
+pub fn AttrWriter.null(mut w: AttrWriter) { if w.key() { w.out.push_str("null") } }
+
+/// Writes JSON text that is already redacted.
+fn AttrWriter.json(mut w: AttrWriter, value: [u8]) { if w.key() { w.out.push_bytes(value) } }
+
+/// The finished object. Invalid UTF-8 is replaced.
+pub fn AttrWriter.finish(move w: AttrWriter) -> str {
+    let AttrWriter { out, count, dropped, .. } = move w
+    if count == 0 { return "{}" }
+    if dropped > 0 {
+        out.push_byte(',')
+        std.json.push_str(mut out, DROPPED_KEY)
+        out.push_byte(':')
+        out.push_u64(dropped)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}

@@ -1,0 +1,36 @@
+"""Sends traces and logs to blood-lens with the real OpenTelemetry SDK over OTLP/HTTP."""
+import sys, time
+from opentelemetry import context, trace
+from opentelemetry._logs import LogRecord, SeverityNumber
+from opentelemetry.exporter.otlp.proto.http import Compression
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+base = sys.argv[1]
+resource = Resource.create({"service.name": "checkout", "deployment.environment": "dev"})
+tracing = TracerProvider(resource=resource)
+tracing.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{base}/v1/traces", compression=Compression.Gzip)))
+trace.set_tracer_provider(tracing)
+logs = LoggerProvider(resource=resource)
+logs.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=f"{base}/v1/logs", compression=Compression.Gzip)))
+logger = logs.get_logger("shop")
+
+
+def log(severity, body, **attributes):
+    logger.emit(LogRecord(timestamp=time.time_ns(), severity_number=severity, body=body, attributes=attributes, context=context.get_current()))
+
+
+tracer = trace.get_tracer("shop")
+with tracer.start_as_current_span("POST /checkout") as root:
+    log(SeverityNumber.INFO, "cart loaded", items=3)
+    with tracer.start_as_current_span("charge card") as span:
+        log(SeverityNumber.ERROR, "card declined password=hunter2", **{"http.status_code": 402, "api_key": "sk-secret-value"})
+        span.set_status(trace.Status(trace.StatusCode.ERROR, "card declined"))
+    print(format(root.get_span_context().trace_id, "032x"))
+tracing.shutdown()
+logs.shutdown()

@@ -1,0 +1,48 @@
+/// Builds OTLP/Protobuf payloads for tests.
+namespace lens.core.fixtures
+
+pub fn any_text(value: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, value)
+    w.finish()
+}
+
+pub fn any_int(value: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_int64(3, value)
+    w.finish()
+}
+
+pub fn pair(key: str, value: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, key)
+    w.message(2, value)
+    w.finish()
+}
+
+/// A key-value list, or an array when `field` is 5, wrapping already encoded items.
+pub fn any_list(field: proto.FieldNumber, items: [Vec<u8>]) -> Vec<u8> {
+    let list = proto.Writer.new()
+    for item in items { list.message(1, item) }
+    let w = proto.Writer.new()
+    w.message(field, list.finish())
+    w.finish()
+}
+
+/// Wraps records of one service and scope into a full export request.
+pub fn request(service: str, scope: str, records: [Vec<u8>]) -> Vec<u8> {
+    let resource = proto.Writer.new()
+    resource.message(1, pair("service.name", any_text(service)))
+    resource.message(1, pair("host.name", any_text("laptop")))
+    let named = proto.Writer.new()
+    named.string(1, scope)
+    let scoped = proto.Writer.new()
+    scoped.message(1, named.finish())
+    for record in records { scoped.message(2, record) }
+    let group = proto.Writer.new()
+    group.message(1, resource.finish())
+    group.message(2, scoped.finish())
+    let top = proto.Writer.new()
+    top.message(1, group.finish())
+    top.finish()
+}

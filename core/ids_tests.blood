@@ -1,0 +1,19 @@
+namespace lens.core
+
+test "trace and span IDs survive hex and byte round trips" (seed: u64, mut t: std.Tape) {
+    let trace = TraceId { hi: t.draw<u64>(), lo: t.draw<u64>() }
+    assert TraceId.from_hex(trace.to_hex()) == .Some(trace)
+    assert TraceId.from_bytes(trace.to_bytes()) == .Some(trace)
+    let span = SpanId { value: t.draw<u64>() }
+    assert SpanId.from_hex(span.to_hex()) == .Some(span)
+    assert SpanId.from_bytes(span.to_bytes()) == .Some(span)
+}
+
+test "IDs of the wrong length or alphabet are refused" {
+    assert TraceId.from_hex("5b8efff798038103d269b633813fc60") == .None
+    assert TraceId.from_hex("5b8efff798038103d269b633813fc60g") == .None
+    assert TraceId.from_bytes([1u8, 2u8]) == .None
+    assert SpanId.from_hex("eee19b7ec3c1b1740") == .None
+    let upper = TraceId.from_hex("5B8EFFF798038103D269B633813FC60C")
+    assert upper.unwrap_or(TraceId {}).to_hex() == "5b8efff798038103d269b633813fc60c"
+}

@@ -1,0 +1,161 @@
+namespace lens.tui
+
+const T0: u64 = 1_700_000_000_000_000_000
+
+fn entry(severity: u8, body: str, attributes: str) -> lens.core.Log {
+    lens.core.Log { time_ns: T0, observed_ns: T0, severity, body: body.clone(), attributes: attributes.clone() }
+}
+
+fn news(first_id: u64, service: str, move logs: Vec<lens.core.Log>) -> News {
+    News { first_id, batches: [lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service: service.clone() }, logs: move logs }] }] }
+}
+
+fn key(code: u32) -> terminal.Event { terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+fn press(mut s: Screen, code: u32) { let _ = s.on_event(key(code), []) }
+
+fn type_text(mut s: Screen, text: str) { for b in std.bytes.of_str(text) { press(mut s, b.to_u32()) } }
+
+/// What the terminal shows, line by line.
+fn shown_lines(mut app: tui.TestApp<()>, mut s: Screen, height: u64) -> Vec<str> {
+    app.draw { mut v => s.draw(mut v) }
+    let out: Vec<str> = []
+    for i in 0..height { out.push(app.row(i)) }
+    out
+}
+
+test "logs show in order with the newest at the bottom" {
+    let s = Screen.new("http://127.0.0.1:4318", 0, 1_000_000)?
+    let app = tui.TestApp.new<()>(100, 8)
+    let lines = shown_lines(mut app, mut s, 8)
+    assert lines[1].contains("Waiting for logs")
+    let logs: Vec<lens.core.Log> = []
+    for i in 0..12 { logs.push(entry(9, "tick $i", "{\"user\":\"ann\",\"n\":$i}")) }
+    s.add(news(1, "api", move logs))
+    lines = shown_lines(mut app, mut s, 8)
+    assert lines[0].contains("12 logs") && lines[0].contains("live")
+    assert lines[1].contains("22:13:20.000 INFO  api tick 7")
+    assert lines[5].contains("tick 11") && lines[5].contains("user=ann n=11")
+    // Scrolling up pauses, and what arrives then is counted.
+    press(mut s, terminal.KEY_UP)
+    s.add(news(13, "api", [entry(17, "late", "{}")]))
+    lines = shown_lines(mut app, mut s, 8)
+    assert lines[0].contains("paused, 1 new below")
+    assert lines[5].contains("▸ 22:13:20.000 INFO  api tick 11")
+    press(mut s, 'f')
+    lines = shown_lines(mut app, mut s, 8)
+    assert lines[0].contains("live") && lines[5].contains("ERROR api late")
+}
+
+test "a log cannot move the cursor, add lines or reorder text" {
+    let s = Screen.new("here", 0, 1_000_000)?
+    let app = tui.TestApp.new<()>(120, 8)
+    let nasty = "a\x1b[2Jb\x1b]0;title\x07c\u{202E}d\re\nsecond \u{9B}31m line"
+    s.add(news(1, "api\x1b[H\nx", [entry(9, nasty, "{\"k\\u001b[2J\\n\":\"v\\u001b[2J\\nw\"}"), entry(9, "after", "{}")]))
+    let lines = shown_lines(mut app, mut s, 8)
+    assert lines[1].contains("22:13:20.000") && lines[2].contains("after") && !lines[3].contains("22:13:20")
+    press(mut s, terminal.KEY_HOME)
+    press(mut s, terminal.KEY_ENTER)
+    app.draw { mut v => s.draw(mut v) }
+    for hazard in ["\x1b", "\x07", "\u{202E}", "\r", "\u{9B}"] { assert !app.text().contains(hazard) }
+    assert app.contains("second")
+    assert s.list.total_rows() == s.height_of(1) + 1
+}
+
+test "details open below a log and close again" {
+    let s = Screen.new("here", 0, 1_000_000)?
+    let app = tui.TestApp.new<()>(60, 14)
+    let long = "${std.text.repeat("word ", 20)}end"
+    s.add(news(1, "api", [entry(9, "first", "{}"), entry(13, long, "{\"http.route\":\"/items\"}")]))
+    press(mut s, terminal.KEY_ENTER)
+    let lines = shown_lines(mut app, mut s, 14)
+    assert app.contains("end") && app.contains("http.route") && app.contains("/items") && app.contains("2023-11-14 22:13:20.000")
+    assert lines[1].contains("first") && lines[2].contains("▾")
+    press(mut s, terminal.KEY_ENTER)
+    app.draw { mut v => s.draw(mut v) }
+    assert !app.contains("http.route")
+}
+
+test "searching while typing, with a mistake on the way" {
+    let s = Screen.new("here", 0, 1_000_000)?
+    let app = tui.TestApp.new<()>(100, 8)
+    s.add(news(1, "api", [entry(9, "good morning", "{}"), entry(17, "bad gateway", "{}")]))
+    press(mut s, '/')
+    type_text(mut s, "level>=")
+    app.draw { mut v => s.draw(mut v) }
+    assert s.typing is .Some(t) && t.problem != "" && app.contains(t.problem)
+    type_text(mut s, "warn")
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("bad gateway") && !app.contains("good morning")
+    press(mut s, terminal.KEY_ENTER)
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("Search: level>=warn 1 log")
+    // Letters are commands again, and Esc shows everything.
+    press(mut s, terminal.KEY_ESCAPE)
+    app.draw { mut v => s.draw(mut v) }
+    assert app.contains("good morning")
+    assert s.on_event(key('q'), []) == .Quit
+}
+
+test "one key shows the whole trace of a log" {
+    let s = Screen.new("here", 0, 1_000_000)?
+    let traced = entry(9, "in the trace", "{}")
+    traced.trace = lens.core.TraceId { hi: 1, lo: 2 }
+    s.add(news(1, "api", [entry(9, "outside", "{}"), move traced]))
+    press(mut s, 't')
+    assert s.message.contains("Select a log")
+    press(mut s, terminal.KEY_UP)
+    press(mut s, 't')
+    assert s.shown == [2] && s.selected is .Some(id) && id == 2
+}
+
+/// Everything that must hold between events.
+fn check_screen(mut app: tui.TestApp<()>, mut s: Screen, height: u64, what: str) needs { std.test.Asserts } {
+    app.draw { mut v => s.draw(mut v) }
+    assert s.shown[s.gone..].to_vec() == s.logs.matching(s.filter)
+    assert s.list.len() == s.shown.len()
+    let total: i64 = 0
+    for i in 0..s.shown.len() {
+        let want = if i < s.gone { 0 } else if s.opened.contains(s.shown[i]) { s.height_of(s.shown[i]) } else { 1 }
+        if s.list.height(i) != want { std.r#test.fail_msg("row $i of ${s.shown.len()}, gone ${s.gone}, id ${s.shown[i]}: height ${s.list.height(i)}, want $want, width ${s.width}") }
+        total += want
+    }
+    let lines = s.lines.to_i64()
+    assert s.top_line() >= 0 && s.top_line() <= std.num.max(total - lines, 0)
+    if s.follows() { assert s.selected is .None && s.unseen == 0 }
+    if s.selected is .Some(id) {
+        let at = s.index_of(id)
+        assert at >= s.gone && at < s.shown.len() && s.shown[at] == id
+        let top = s.list.top(at) - s.top_line()
+        if top >= lines || top + s.list.height(at) <= 0 { std.r#test.fail_msg("after $what: log $id at line $top of $lines, height ${s.list.height(at)}, gone ${s.gone} of ${s.shown.len()}") }
+    }
+    // The bottom line of the list shows the newest log when following.
+    if s.follows() && total >= lines && !s.opened.contains(s.shown[s.shown.len() - 1]) {
+        assert app.row(height - 3).contains("#${s.shown[s.shown.len() - 1]}#")
+    }
+}
+
+test "any mix of logs, keys and sizes keeps the view consistent" (seed: u64, mut t: std.Tape) {
+    let s = Screen.new("here", 0, 2000 + t.pick(60_000))?
+    let app = tui.TestApp.new<()>(80, 20)
+    let height: u64 = 20
+    let id: u64 = 1
+    let keys = [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_HOME, terminal.KEY_END, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ESCAPE]
+    for _ in 0..40 {
+        let what = t.pick(8)
+        match what {
+            0 | 1 | 2 => {
+                let logs: Vec<lens.core.Log> = []
+                for i in 0..t.pick(40) { logs.push(entry((t.pick(5) * 4 + 1).to_u8(), "#${id + i}# ${std.text.repeat("ab\n", t.pick(6))}", if t.bool() { "{}" } else { "{\"k\":\"v\"}" })) }
+                let n = logs.len()
+                s.add(news(id, "api", move logs))
+                id += n
+            }
+            3 => { height = 1 + t.pick(30); app.resize((45 + t.pick(100)).to_u16(), height.to_u16()) }
+            4 => { let search = ["", "level>=warn", "@k=v", "nothing"][t.pick(4)]; s.apply(search)? }
+            5 => { let _ = s.on_event(terminal.Event.Mouse { kind: [terminal.MOUSE_SCROLL_UP, terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_PRESS][t.pick(3)], button: 0, col: 1, row: t.pick(height).to_u32(), mods: 0 }, []) }
+            _ => press(mut s, keys[t.pick(keys.len())])
+        }
+        if height > 3 { check_screen(mut app, mut s, height, "event $what") }
+    }
+}

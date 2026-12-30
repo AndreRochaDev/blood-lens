@@ -1,0 +1,12 @@
+/// Pure telemetry core: model, decoders, line parser, redactor and filters. It can reach no host
+/// service, so the compiler proves that parsing and redaction touch neither network nor disk.
+Package {
+    name: "lens.core"
+    caps: []
+    deps: [
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

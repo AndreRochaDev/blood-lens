@@ -1,0 +1,72 @@
+/// Turns a stream of bytes from a pipe or a wrapped command into batches of logs.
+namespace lens.ingest
+
+/// Longer lines are cut, so one runaway line cannot fill the memory.
+const MAX_LINE: u64 = 262_144
+const CUT_MARK: str = " [line cut at 256 KiB]"
+
+/// Splits a stream into lines and parses them. Chunks may end anywhere, even inside a character.
+pub struct LineFeed {
+    priv parser: lens.core.LineParser
+    /// The service of lines that name none themselves.
+    priv service: str
+    /// The start of a line whose end has not arrived.
+    priv rest: std.bytes.Bytes
+    /// The rest of the current line is thrown away.
+    priv cutting: bool = false
+}
+
+pub fn LineFeed.new(source: lens.core.Source, service: str) -> LineFeed {
+    LineFeed { parser: lens.core.LineParser.new(source), service: service.clone(), rest: std.bytes.Bytes.new() }
+}
+
+fn add_line(mut f: LineFeed, rx: lens.core.Redactor, line: [u8], received_ns: u64, mut batch: lens.core.Batch) {
+    if std.bytes.trim_ascii(line).is_empty() { return }
+    let lens.core.Line { service, log } = f.parser.parse(rx, line, received_ns)
+    let name = service ?? f.service.clone()
+    for i in 0..batch.groups.len() {
+        if batch.groups[i].resource.service == name { batch.groups[i].logs.push(move log); return }
+    }
+    batch.groups.push(lens.core.Group { resource: lens.core.Resource { service: move name }, logs: [move log] })
+}
+
+/// Parses the line held in `rest` and forgets it.
+fn finish_rest(mut f: LineFeed, rx: lens.core.Redactor, received_ns: u64, mut batch: lens.core.Batch) {
+    let line = std.mem.replace(mut f.rest, std.bytes.Bytes.new())
+    add_line(mut f, rx, line, received_ns, mut batch)
+}
+
+/// Adds a chunk and returns the logs of every line it completes.
+pub fn LineFeed.push(mut f: LineFeed, rx: lens.core.Redactor, chunk: [u8], received_ns: u64) -> lens.core.Batch {
+    let batch = lens.core.Batch {}
+    let at: u64 = 0
+    while at < chunk.len() {
+        // The end of the line, or of the chunk when the line goes on.
+        let stop = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        let ends = stop < chunk.len()
+        let part = chunk[at..stop]
+        if !f.cutting {
+            let whole = f.rest.is_empty() && ends && part.len() <= MAX_LINE
+            if whole { add_line(mut f, rx, part, received_ns, mut batch) }
+            else if f.rest.len() + part.len() > MAX_LINE {
+                f.rest.push_bytes(part[..MAX_LINE - f.rest.len()])
+                f.rest.push_str(CUT_MARK)
+                finish_rest(mut f, rx, received_ns, mut batch)
+                f.cutting = true
+            } else {
+                f.rest.push_bytes(part)
+                if ends { finish_rest(mut f, rx, received_ns, mut batch) }
+            }
+        }
+        if ends { f.cutting = false }
+        at = stop + 1
+    }
+    batch
+}
+
+/// The last line, when the stream ends without a newline.
+pub fn LineFeed.finish(mut f: LineFeed, rx: lens.core.Redactor, received_ns: u64) -> lens.core.Batch {
+    let batch = lens.core.Batch {}
+    finish_rest(mut f, rx, received_ns, mut batch)
+    batch
+}

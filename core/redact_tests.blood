@@ -1,0 +1,47 @@
+namespace lens.core
+
+fn clean(text: str) -> str fails { regex.Refused } { Redactor.new([])?.clean(text) }
+
+test "secrets are removed and the text around them is kept" {
+    for (input, want) in [
+        ("Authorization: Bearer abc123.def-456 sent", "Authorization: [REDACTED] sent")
+        ("authorization=Basic dXNlcjpwYXNz", "authorization=[REDACTED]")
+        ("retry with bearer 9f8a7b6c5d4e", "retry with bearer [REDACTED]")
+        ("x-api-key: k_12345, next", "x-api-key: [REDACTED], next")
+        ("Cookie: sid=abc; theme=dark", "Cookie: [REDACTED]")
+        ("{\"password\":\"hunter2\",\"user\":\"ann\"}", "{\"password\":\"[REDACTED]\",\"user\":\"ann\"}")
+        ("postgres://app:s3cr3t@db:5432/x", "postgres://app:[REDACTED]@db:5432/x")
+        ("login password=hunter2&next=/", "login password=[REDACTED]&next=/")
+        ("key AKIAIOSFODNN7EXAMPLE used", "key [REDACTED] used")
+        ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVP end", "jwt [REDACTED] end")
+        ("ghp_abcdefghijklmnopqrstuvwxyz0123 and sk-proj-abcdefghijklmnopqrst", "[REDACTED] and [REDACTED]")
+    ] {
+        assert clean(input)? == want
+    }
+}
+
+test "ordinary text is left alone" {
+    for text in [
+        "bearer authentication failed"
+        "max_tokens=100 prompt_tokens: 12"
+        "GET /users/42 took 12ms"
+        "tokenizer loaded; cookies accepted"
+        "ratio 10:30 at http://localhost:4318/v1/logs"
+        ""
+    ] {
+        assert clean(text)? == text
+    }
+}
+
+test "secret names match as path segments" {
+    for key in ["Authorization", "x-api-key", "DB_PASSWORD", "set-cookie", "client_secret", "refreshToken", "pwd"] {
+        assert is_secret_name(key)
+    }
+    for key in ["input_tokens", "author", "keyboard", "path", "password_hint_shown"] { assert !is_secret_name(key) }
+}
+
+test "extra patterns are applied and the off switch keeps text" {
+    let custom = Redactor.new(["emp-[0-9]+"])?
+    assert custom.clean("badge emp-4411 ok") == "badge [REDACTED] ok"
+    assert Redactor.off().clean("password=x") == "password=x"
+}

@@ -1,0 +1,65 @@
+namespace lens.cli
+
+const HOUR_NS: u64 = 3_600_000_000_000
+
+test "ages count back from now" {
+    let now = 100 * HOUR_NS
+    assert since_ns(.None, now)? == 0
+    assert since_ns(.Some("90s"), now)? == now - 90_000_000_000
+    assert since_ns(.Some("15m"), now)? == now - HOUR_NS / 4
+    assert since_ns(.Some("2h"), now)? == now - 2 * HOUR_NS
+    assert since_ns(.Some("7d"), now)? == 0
+    for bad in ["", "5", "h", "5w", "-5m", "5 m", "1.5h"] {
+        let got = try { since_ns(.Some(bad.clone()), now)? }
+        if got is .Ok(_) { std.r#test.fail_msg("should be refused: $bad") }
+    }
+}
+
+test "text from logs cannot control the terminal" {
+    let out = ""
+    put_plain(mut out, "a\x1b[31mb\rc\td\ne\u{202E}f\u{9B}g\x07 é 价", "> ")
+    assert out == "a\u{FFFD}[31mb\u{FFFD}c    d\n> e\u{FFFD}f\u{FFFD}g\u{FFFD} é 价"
+}
+
+test "a trace shows every span, also orphans and circles" {
+    let spans: Vec<lens.store.SpanRow> = []
+    // 1 has a child 2, 3 lost its parent, and 4 and 5 are each other's parents.
+    for (id, parent) in [(1u64, 0u64), (2, 1), (3, 9), (4, 5), (5, 4)] {
+        spans.push(lens.store.SpanRow { service: "api", span: lens.core.Span {
+            trace: lens.core.TraceId { lo: 1 }, span: lens.core.SpanId { value: id }, parent: lens.core.SpanId { value: parent }
+            name: "span-$id", start_ns: id * 100, end_ns: if id == 3 { std.u64.MAX } else { id * 100 + 50 }
+        } })
+    }
+    let out = ""
+    put_trace(mut out, Look { color: false, offset_s: 0 }, lens.store.Trace { spans: move spans, logs: [] }, std.time.at_offset(std.time.Timestamp { ns: 0 }, 0).date)
+    let lines: Vec<str> = []
+    for line in std.text.split(out, "\n") { lines.push(line.clone()) }
+    for id in 1..=5 {
+        let seen: u64 = 0
+        for line in lines { if line.contains("span-$id") { seen += 1 } }
+        assert seen == 1
+    }
+    assert lines[1].contains("  api span-2")
+}
+
+/// Plays one second per step and returns the step that stopped, or -1.
+fn stops_at(wrapped: bool, view: bool, asked: [bool], ended: [bool]) -> i64 {
+    let w = Watch { wrapped, view }
+    for i in 0..asked.len() { if next_step(mut w, asked[i], ended[i], i * 1000) == .Stop { return i.to_i64() } }
+    -1
+}
+
+test "a run ends when it should, and not before" {
+    // The receiver alone stops at once, and after a pipe ended it goes on until asked.
+    assert stops_at(false, false, [false, true], [true, true]) == 1
+    // A pipe gets two seconds to end after Ctrl-C.
+    assert stops_at(false, false, [true, false, false, false, false], [false, false, false, false, false]) == 3
+    assert stops_at(false, false, [true, true], [false, false]) == 1
+    // A wrapped command ends the run, and is waited for after the first Ctrl-C.
+    assert stops_at(true, false, [false, false], [false, true]) == 1
+    assert stops_at(true, false, [true, false, false, false], [false, false, false, true]) == 3
+    // With a view, the end of the command does not end the run, closing the view does.
+    assert stops_at(true, true, [false, false, true], [true, true, true]) == 2
+    assert stops_at(false, true, [false, true], [false, false]) == 1
+    assert stops_at(true, true, [true, false, false], [false, false, true]) == 2
+}

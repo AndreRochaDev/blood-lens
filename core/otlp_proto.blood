@@ -1,0 +1,384 @@
+/// Decodes OTLP/Protobuf export requests for logs and traces.
+namespace lens.core
+
+/// A payload that cannot be decoded at all. `at` is a byte offset.
+@derive(Eq, Show)
+pub struct BadPayload { pub at: u64, pub reason: str }
+
+/// What a decoder needs besides the payload.
+@derive(Copy)
+pub struct Decoding {
+    /// Used when a record carries no time of its own.
+    pub received_ns: u64
+    pub max_bytes: u64 = 16_777_216
+}
+
+fn options(d: Decoding) -> proto.Options {
+    proto.Options { max_message_bytes: d.max_bytes, discard_unknown: true, ..proto.Options.standard() }
+}
+
+/// Writes one `KeyValue`.
+fn put_pair(rx: Redactor, mut w: AttrWriter, pair: proto.Reader, data: [u8]) fails { proto.Error } {
+    let r = pair
+    let key: [u8] = data[0..0]
+    let value: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() { 1 => key = r.bytes_view(data, f)?, 2 => value = .Some(f), _ => () }
+    }
+    let mark = w.enter(rx, key)
+    if value is .Some(f) { put_any(rx, mut w, r.child(data, f)?, data)? } else { w.null() }
+    w.leave(mark)
+}
+
+/// Writes one `AnyValue` at the open key. A key-value list goes one level deeper.
+fn put_any(rx: Redactor, mut w: AttrWriter, any: proto.Reader, data: [u8]) fails { proto.Error } {
+    let r = any
+    let last: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) { last = .Some(f) }
+    let .Some(f) = last else { w.null(); return }
+    match f.number() {
+        1 => w.text(rx, r.bytes_view(data, f)?)
+        2 => w.bool(r.bool(data, f)?)
+        3 => w.int(r.int64(data, f)?)
+        4 => w.double(r.double(data, f)?)
+        6 => {
+            let list = r.child(data, f)?
+            while list.next(data)? is .Some(pair) {
+                if pair.number() == 1 { put_pair(rx, mut w, list.child(data, pair)?, data)? }
+            }
+        }
+        _ => {
+            let out = std.bytes.Bytes.new()
+            json_any(rx, any, data, mut out)?
+            w.json(out)
+        }
+    }
+}
+
+/// Appends one `AnyValue` as JSON, keeping its nesting.
+fn json_any(rx: Redactor, any: proto.Reader, data: [u8], mut out: std.bytes.Bytes) fails { proto.Error } {
+    let r = any
+    let last: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) { last = .Some(f) }
+    let .Some(f) = last else { out.push_str("null"); return }
+    match f.number() {
+        1 => put_text(rx, r.bytes_view(data, f)?, mut out)
+        2 => out.push_str(if r.bool(data, f)? { "true" } else { "false" })
+        3 => out.push_i64(r.int64(data, f)?)
+        4 => put_double(r.double(data, f)?, mut out)
+        5 => {
+            let list = r.child(data, f)?
+            out.push_byte('[')
+            let first = true
+            while list.next(data)? is .Some(item) {
+                if item.number() != 1 { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                json_any(rx, list.child(data, item)?, data, mut out)?
+            }
+            out.push_byte(']')
+        }
+        6 => {
+            let list = r.child(data, f)?
+            out.push_byte('{')
+            let first = true
+            while list.next(data)? is .Some(item) {
+                if item.number() != 1 { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                json_pair(rx, list.child(data, item)?, data, mut out)?
+            }
+            out.push_byte('}')
+        }
+        7 => {
+            let text = ""
+            let raw = r.bytes_view(data, f)?
+            std.enc.push_base64(mut text, raw, raw.len(), .Standard)
+            std.json.push_str(mut out, text)
+        }
+        _ => out.push_str("null")
+    }
+}
+
+fn json_pair(rx: Redactor, pair: proto.Reader, data: [u8], mut out: std.bytes.Bytes) fails { proto.Error } {
+    let r = pair
+    let key: [u8] = data[0..0]
+    let value: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() { 1 => key = r.bytes_view(data, f)?, 2 => value = .Some(f), _ => () }
+    }
+    std.json.push_str_bytes(mut out, key)
+    out.push_byte(':')
+    if rx.hides(key) { std.json.push_str(mut out, REDACTED); return }
+    if value is .Some(f) { json_any(rx, r.child(data, f)?, data, mut out)? } else { out.push_str("null") }
+}
+
+/// A log body: text as it is, anything else as JSON.
+fn body_text(rx: Redactor, any: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let r = any
+    let last: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) { last = .Some(f) }
+    let .Some(f) = last else { return "" }
+    if f.number() == 1 { return rx.clean(r.bytes_view(data, f)?) }
+    let out = std.bytes.Bytes.new()
+    json_any(rx, any, data, mut out)?
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Writes a field of the record itself as an attribute, unless it is empty.
+fn put_named(rx: Redactor, mut w: AttrWriter, key: str, value: [u8]) {
+    if value.len() == 0 { return }
+    let mark = w.enter(rx, key)
+    w.text(rx, value)
+    w.leave(mark)
+}
+
+/// The text of a string attribute, or `.None` for another type.
+fn string_value(pair: proto.Reader, data: [u8]) -> Option<([u8], [u8])> fails { proto.Error } {
+    let r = pair
+    let key: [u8] = data[0..0]
+    let value: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() { 1 => key = r.bytes_view(data, f)?, 2 => value = .Some(f), _ => () }
+    }
+    let .Some(f) = value else { return .None }
+    let any = r.child(data, f)?
+    let text: Option<[u8]> = .None
+    while any.next(data)? is .Some(v) { text = if v.number() == 1 { .Some(any.bytes_view(data, v)?) } else { .None } }
+    let .Some(found) = text else { return .None }
+    .Some((key, found))
+}
+
+/// Fills the promoted resource fields from one string attribute.
+fn promote(mut resource: Resource, key: [u8], value: [u8]) {
+    match std.text.from_utf8_lossy(key) {
+        "service.name" => resource.service = std.text.from_utf8_lossy(value)
+        "service.instance.id" => resource.instance = std.text.from_utf8_lossy(value)
+        "deployment.environment.name" | "deployment.environment" => resource.environment = std.text.from_utf8_lossy(value)
+        _ => ()
+    }
+}
+
+/// The service name for telemetry that does not say where it came from.
+pub const UNKNOWN_SERVICE: str = "unknown"
+
+fn read_resource(rx: Redactor, message: proto.Reader, data: [u8]) -> Resource fails { proto.Error } {
+    let r = message
+    let out = Resource {}
+    let w = AttrWriter.new()
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let pair = r.child(data, f)?
+        if string_value(pair, data)? is .Some((key, value)) { promote(mut out, key, value) }
+        put_pair(rx, mut w, pair, data)?
+    }
+    out.attributes = AttrWriter.finish(move w)
+    out
+}
+
+/// `InstrumentationScope.name`.
+fn read_scope(message: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let r = message
+    let name = ""
+    while r.next(data)? is .Some(f) { if f.number() == 1 { name = std.text.from_utf8_lossy(r.bytes_view(data, f)?) } }
+    name
+}
+
+/// An absent ID is the default. One of the wrong length makes the record invalid.
+fn trace_id(bytes: [u8], mut valid: bool) -> TraceId {
+    if bytes.len() == 0 { return TraceId {} }
+    if TraceId.from_bytes(bytes) is .Some(id) { id } else { valid = false; TraceId {} }
+}
+
+fn span_id(bytes: [u8], mut valid: bool) -> SpanId {
+    if bytes.len() == 0 { return SpanId {} }
+    if SpanId.from_bytes(bytes) is .Some(id) { id } else { valid = false; SpanId {} }
+}
+
+/// Applies the rules every log shares, whatever wire format it came in.
+fn settle(mut log: Log, d: Decoding) {
+    if log.observed_ns == 0 { log.observed_ns = d.received_ns }
+    if log.time_ns == 0 { log.time_ns = log.observed_ns }
+    if log.severity > 24 { log.severity = 0 }
+    if log.severity == 0 { log.severity = severity_from_name(log.severity_text) ?? 0 }
+    sign(mut log)
+}
+
+fn read_log(rx: Redactor, message: proto.Reader, data: [u8], scope: str, d: Decoding) -> Option<Log> fails { proto.Error } {
+    let r = message
+    let log = Log { time_ns: 0, observed_ns: 0, body: "" }
+    let valid = true
+    let w = AttrWriter.new()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => log.time_ns = r.fixed64(data, f)?
+            2 => log.severity = std.num.clamp(r.enum_i32(data, f)?, 0, 25).to_u8()
+            3 => log.severity_text = std.text.from_utf8_lossy(r.bytes_view(data, f)?)
+            5 => log.body = body_text(rx, r.child(data, f)?, data)?
+            6 => put_pair(rx, mut w, r.child(data, f)?, data)?
+            9 => log.trace = trace_id(r.bytes_view(data, f)?, mut valid)
+            10 => log.span = span_id(r.bytes_view(data, f)?, mut valid)
+            11 => log.observed_ns = r.fixed64(data, f)?
+            12 => put_named(rx, mut w, "event.name", r.bytes_view(data, f)?)
+            _ => ()
+        }
+    }
+    if !valid { return .None }
+    put_named(rx, mut w, "otel.scope.name", scope)
+    log.attributes = AttrWriter.finish(move w)
+    settle(mut log, d)
+    .Some(move log)
+}
+
+fn read_status(message: proto.Reader, data: [u8], rx: Redactor, mut span: Span) fails { proto.Error } {
+    let r = message
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => span.status_message = rx.clean(r.bytes_view(data, f)?)
+            3 => span.status = Status.from_code(r.enum_i32(data, f)?.to_i64())
+            _ => ()
+        }
+    }
+}
+
+/// Appends one span event as a JSON object.
+fn json_event(rx: Redactor, message: proto.Reader, data: [u8], mut out: std.bytes.Bytes) fails { proto.Error } {
+    let r = message
+    let time: u64 = 0
+    let name: [u8] = data[0..0]
+    let w = AttrWriter.new()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => time = r.fixed64(data, f)?
+            2 => name = r.bytes_view(data, f)?
+            3 => put_pair(rx, mut w, r.child(data, f)?, data)?
+            _ => ()
+        }
+    }
+    push_event(rx, time, name, AttrWriter.finish(move w), mut out)
+}
+
+/// The time is a string because JavaScript cannot hold 64-bit integers.
+fn push_event(rx: Redactor, time_ns: u64, name: [u8], attributes: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"time_ns\":\"")
+    out.push_u64(time_ns)
+    out.push_str("\",\"name\":")
+    put_text(rx, name, mut out)
+    out.push_str(",\"attributes\":")
+    out.push_str(attributes)
+    out.push_byte('}')
+}
+
+fn push_link(trace: TraceId, span: SpanId, attributes: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"trace_id\":\"${trace.to_hex()}\",\"span_id\":\"${span.to_hex()}\",\"attributes\":")
+    out.push_str(attributes)
+    out.push_byte('}')
+}
+
+fn json_link(rx: Redactor, message: proto.Reader, data: [u8], mut out: std.bytes.Bytes) fails { proto.Error } {
+    let r = message
+    let valid = true
+    let trace = TraceId {}
+    let span = SpanId {}
+    let w = AttrWriter.new()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => trace = trace_id(r.bytes_view(data, f)?, mut valid)
+            2 => span = span_id(r.bytes_view(data, f)?, mut valid)
+            4 => put_pair(rx, mut w, r.child(data, f)?, data)?
+            _ => ()
+        }
+    }
+    push_link(trace, span, AttrWriter.finish(move w), mut out)
+}
+
+/// Starts or continues a JSON array held in `out`.
+fn next_item(mut out: std.bytes.Bytes) { out.push_byte(if out.is_empty() { '[' } else { ',' }) }
+
+fn finish_items(move out: std.bytes.Bytes) -> str {
+    if out.is_empty() { return "[]" }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `.None` for a span whose IDs are missing or the wrong length: it could never be found again.
+fn read_span(rx: Redactor, message: proto.Reader, data: [u8], scope: str) -> Option<Span> fails { proto.Error } {
+    let r = message
+    let span = Span { trace: TraceId {}, span: SpanId {}, scope: scope.clone() }
+    let valid = true
+    let w = AttrWriter.new()
+    let events = std.bytes.Bytes.new()
+    let links = std.bytes.Bytes.new()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => span.trace = trace_id(r.bytes_view(data, f)?, mut valid)
+            2 => span.span = span_id(r.bytes_view(data, f)?, mut valid)
+            4 => span.parent = span_id(r.bytes_view(data, f)?, mut valid)
+            5 => span.name = rx.clean(r.bytes_view(data, f)?)
+            6 => span.kind = std.num.clamp(r.enum_i32(data, f)?, 0, 5).to_u8()
+            7 => span.start_ns = r.fixed64(data, f)?
+            8 => span.end_ns = r.fixed64(data, f)?
+            9 => put_pair(rx, mut w, r.child(data, f)?, data)?
+            11 => { next_item(mut events); json_event(rx, r.child(data, f)?, data, mut events)? }
+            13 => { next_item(mut links); json_link(rx, r.child(data, f)?, data, mut links)? }
+            15 => read_status(r.child(data, f)?, data, rx, mut span)?
+            16 => span.flags = r.fixed32(data, f)?
+            _ => ()
+        }
+    }
+    if !valid || span.trace.is_none() || span.span.is_none() { return .None }
+    span.attributes = AttrWriter.finish(move w)
+    span.events = finish_items(move events)
+    span.links = finish_items(move links)
+    .Some(move span)
+}
+
+@derive(Copy, Eq)
+enum Signal { Logs, Traces }
+
+/// Both requests nest the same way: resource groups (1) hold a resource (1) and scope groups (2),
+/// which hold a scope (1) and records (2). Fields may come in any order.
+fn read_groups(rx: Redactor, data: [u8], d: Decoding, signal: Signal) -> Batch fails { proto.Error } {
+    let batch = Batch {}
+    let top = proto.Reader.new(data, options(d))?
+    while top.next(data)? is .Some(outer) {
+        if outer.number() != 1 { continue }
+        let group = Group {}
+        let r = top.child(data, outer)?
+        while r.next(data)? is .Some(f) {
+            if f.number() == 1 { group.resource = read_resource(rx, r.child(data, f)?, data)? }
+            if f.number() != 2 { continue }
+            let scope = ""
+            let names = r.child(data, f)?
+            while names.next(data)? is .Some(s) { if s.number() == 1 { scope = read_scope(names.child(data, s)?, data)? } }
+            let records = r.child(data, f)?
+            while records.next(data)? is .Some(item) {
+                if item.number() != 2 { continue }
+                let message = records.child(data, item)?
+                match signal {
+                    .Logs => match move read_log(rx, message, data, scope, d)? {
+                        .Some(log) => group.logs.push(move log)
+                        .None => batch.rejected += 1
+                    }
+                    .Traces => match move read_span(rx, message, data, scope)? {
+                        .Some(span) => group.spans.push(move span)
+                        .None => batch.rejected += 1
+                    }
+                }
+            }
+        }
+        if group.resource.service == "" { group.resource.service = UNKNOWN_SERVICE.clone() }
+        if group.logs.len() + group.spans.len() > 0 { batch.groups.push(move group) }
+    }
+    batch
+}
+
+/// Decodes an `ExportLogsServiceRequest`.
+pub fn decode_logs(rx: Redactor, data: [u8], d: Decoding) -> Batch fails { BadPayload } {
+    read_groups(rx, data, d, .Logs) catch { proto.Error { at, fault } => fail BadPayload { at, reason: "invalid Protobuf: $fault" } }
+}
+
+/// Decodes an `ExportTraceServiceRequest`.
+pub fn decode_traces(rx: Redactor, data: [u8], d: Decoding) -> Batch fails { BadPayload } {
+    read_groups(rx, data, d, .Traces) catch { proto.Error { at, fault } => fail BadPayload { at, reason: "invalid Protobuf: $fault" } }
+}

@@ -1,0 +1,39 @@
+/// Groups repeats of one error by the shape of its message.
+namespace lens.core
+
+fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b >= 128 }
+
+/// A hash of the first line with the parts that vary taken out: words holding a digit, and quoted
+/// text. "user 17 not found" and "User 98 not found" are the same error. Never returns 0.
+pub fn signature(message: [u8]) -> u64 {
+    let shape = std.bytes.Bytes.with_capacity(64)
+    let at: u64 = 0
+    while at < message.len() && at < 512 && message[at] != '\n' {
+        let b = message[at]
+        if b == '"' || b == '\'' {
+            let end = at + 1
+            while end < message.len() && message[end] != b && message[end] != '\n' { end += 1 }
+            if end < message.len() && message[end] == b {
+                shape.push_byte('?')
+                at = end + 1
+                continue
+            }
+        }
+        if !is_word_byte(b) {
+            shape.push_byte(b)
+            at += 1
+            continue
+        }
+        let from = at
+        let varies = false
+        while at < message.len() && is_word_byte(message[at]) {
+            if std.text.is_ascii_digit(message[at]) { varies = true }
+            at += 1
+        }
+        if varies { shape.push_byte('#') } else { for c in message[from..at] { shape.push_byte(std.text.ascii_lower(c)) } }
+    }
+    std.num.max(std.hash.xxh64(shape, 0), 1)
+}
+
+/// Fills in the signature of a log that is WARN or worse.
+fn sign(mut log: Log) { if log.severity >= WARN { log.signature = signature(log.body) } }

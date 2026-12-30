@@ -1,0 +1,101 @@
+/// What the command line accepts.
+namespace lens.cli
+
+@derive(cli.Command)
+struct ServeArgs {
+    @cli.Command(short: "t", help: "Show the logs live in this terminal, with search. Use --wrap for programs that read keys")
+    tui: cli.Toggle,
+    @cli.Command(short: "s", last_wins: true, value_name: "NAME", help: "Name of the piped program, for lines that name none (default: stdin)")
+    service: Option<str>,
+    @cli.Command(last_wins: true, value_name: "NAME", help: "Run the command after -- and collect its output under this name")
+    wrap: Option<str>,
+    @cli.Command(short: "p", last_wins: true, default: "4318", value_name: "PORT", help: "Port for OTLP/HTTP, on this machine only")
+    port: u16,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Keep telemetry in this file (default: a file that is deleted at the end)")
+    db: Option<str>,
+    @cli.Command(last_wins: true, default: "1024", value_name: "MB", help: "Delete the oldest telemetry beyond this size")
+    db_max_size: u64,
+    @cli.Command(value_name: "REGEX", help: "Also hide text that matches (repeatable)")
+    redact: Vec<str>,
+    @cli.Command(help: "Store passwords, tokens and other secrets as they arrive")
+    no_redact: cli.Toggle,
+    @cli.Command(short: "q", help: "Do not pass the collected output on to this terminal")
+    quiet: cli.Toggle,
+    @cli.Command(positional: true, trailing_var_arg: true, value_name: "COMMAND", help: "The command for --wrap")
+    command: Vec<str>,
+}
+
+/// Which database a search reads.
+@derive(cli.Command)
+struct Where {
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Read this file instead of the running blood-lens")
+    db: Option<str>,
+    @cli.Command(short: "p", last_wins: true, default: "4318", value_name: "PORT", help: "Port of the running blood-lens")
+    port: u16,
+}
+
+@derive(cli.Command)
+struct LogsArgs {
+    @cli.Command(short: "n", last_wins: true, default: "100", value_name: "COUNT", help: "Show at most this many, the newest")
+    limit: u64,
+    @cli.Command(last_wins: true, value_name: "AGE", help: "Only logs from the last 30s, 15m, 2h or 7d")
+    since: Option<str>,
+    @cli.Command(short: "f", help: "Keep showing new logs as they arrive")
+    follow: cli.Toggle,
+    @cli.Command(help: "Print one JSON object per line")
+    json: cli.Toggle,
+    from: Where,
+    @cli.Command(positional: true, allow_non_letter_hyphens: true, value_name: "SEARCH", help: "What to look for")
+    search: Vec<str>,
+}
+
+@derive(cli.Command)
+struct TracesArgs {
+    @cli.Command(short: "n", last_wins: true, default: "50", value_name: "COUNT", help: "Show at most this many, the newest")
+    limit: u64,
+    @cli.Command(last_wins: true, value_name: "AGE", help: "Only traces from the last 30s, 15m, 2h or 7d")
+    since: Option<str>,
+    @cli.Command(short: "s", last_wins: true, value_name: "NAME", help: "Only traces that this service started")
+    service: Option<str>,
+    @cli.Command(last_wins: true, default: "0", value_name: "MS", help: "Only traces that took at least this long")
+    min_ms: u64,
+    @cli.Command(help: "Only traces with an error")
+    errors: cli.Toggle,
+    from: Where,
+}
+
+@derive(cli.Command)
+struct TraceArgs {
+    from: Where,
+    @cli.Command(positional: true, value_name: "TRACE_ID", help: "The 32 hex digits of a trace ID")
+    id: str,
+}
+
+@derive(cli.Command)
+struct ErrorsArgs {
+    @cli.Command(short: "n", last_wins: true, default: "20", value_name: "COUNT", help: "Show at most this many different errors")
+    limit: u64,
+    @cli.Command(last_wins: true, value_name: "AGE", help: "Only errors from the last 30s, 15m, 2h or 7d")
+    since: Option<str>,
+    @cli.Command(help: "Count warnings too")
+    warnings: cli.Toggle,
+    from: Where,
+}
+
+/// See the logs and traces of the programs on this machine
+@derive(cli.Command)
+@cli.Command(name: "blood-lens", version: "blood-lens 0.1.0", after_help: "Examples:\n  my-app 2>&1 | blood-lens --service api        collect what a program prints\n  blood-lens --wrap api -- cargo run            the same, and keep its exit code\n  blood-lens                                    receive OpenTelemetry on port 4318\n  my-app 2>&1 | blood-lens --tui                watch and search live\n  blood-lens logs 'level>=warn timeout'         search what is collected so far\n  blood-lens logs -f service=api                follow new logs\n\nA search is made of words, \"phrases\", /regex/, level>=warn, service=api, trace:ID and @key=value,\njoined by spaces or OR, with - in front to exclude. A word matches the start of a word.")
+enum Cmd {
+    @cli.Command(root: true, help: "See the logs and traces of the programs on this machine")
+    Serve(ServeArgs),
+    /// Search logs
+    Logs(LogsArgs),
+    /// List traces
+    Traces(TracesArgs),
+    /// Show one trace with its spans and logs
+    Trace(TraceArgs),
+    /// List services
+    Services(Where),
+    /// List different errors, with how often each happened
+    Errors(ErrorsArgs),
+}
