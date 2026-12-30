@@ -1,0 +1,75 @@
+/// Spike 1: long-lived SSE over `http.BoundServer` with `SseHub.Memory`, fed by a background task.
+namespace spikes.sse
+
+priv layer Exchange.Sse: http.Exchange needs { http.SseHub, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/v1/stream/logs", 1)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        match req.route_id {
+            1 => {
+                if !http.SseHub.subscribe(meta.conn_id, "logs") {
+                    return .Reply(http.Response.text(503, "too many streams\n"))
+                }
+                .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+            }
+            _ => .Reply(http.Response.text(200, "sse spike\n"))
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        std.sys.Stdio.eprintln("closed conn=${meta.conn_id} reason=${std.text.show(reason)} subscribers=${http.SseHub.subscriber_count("logs")}")
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// Publishes one frame every `gap_ms` until the server stops, counting frames a slow client missed.
+fn publish_loop(handle: http.ServerHandle, gap_ms: i64) needs { http.SseHub, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let seq: u64 = 0
+    let missed: u64 = 0
+    let pad = std.text.repeat("x", 8192)
+    while !handle.is_stopping() {
+        let subscribers = http.SseHub.subscriber_count("logs")
+        if subscribers > 0 {
+            seq += 1
+            let sent_ns = std.sys.Clock.wall().ns
+            let took = http.SseHub.publish("logs", http.SseFrame {
+                event: "log"
+                id: "$seq"
+                data: "$seq $sent_ns $pad"
+            })
+            missed += subscribers - took
+            if seq % 500 == 0 { std.sys.Stdio.eprintln("published=$seq subscribers=$subscribers missed=$missed") }
+        }
+        std.tasks.sleep(std.time.millis(gap_ms)) catch { _ => return }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            provide { http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 256 }) } {
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer signals.close() ?? ()
+                let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: 4319 })?
+                defer handle.release()
+                std.sys.Stdio.eprintln("listening on 127.0.0.1:${handle.port()}")
+                let served: bool = scope {
+                    let publisher = fork { publish_loop(handle, 5) }
+                    let served: Option<()> = provide { Exchange.Sse, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+                        try server.run_on_signals(signals)
+                    }
+                    std.tasks.Task.cancel(move publisher)
+                    served.is_some()
+                }
+                if !served { std.sys.Stdio.eprintln("server stopped with an error") }
+            }
+            0
+        } catch {
+            _ => { std.sys.Stdio.eprintln("sse spike failed"); 1 }
+        }
+    }
+}

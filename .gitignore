@@ -1,0 +1,11 @@
+# Build output
+/out/
+/build/
+*.o
+
+# Captured telemetry
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+__pycache__/

@@ -1,0 +1,77 @@
+/// Spike 4: one read-only MCP tool served over stdio, or over HTTP when `--http` is passed.
+namespace spikes.mcp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TailArgs {
+    service: str
+    limit: u64
+}
+
+fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"service":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["service","limit"],"additionalProperties":false}"#,
+    )?
+    mcp.Catalog.new(tools: [mcp.Tool.new("tail_logs", "Return the newest log lines for a service.", move schema)])?
+}
+
+fn answer(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    match try call.decode<TailArgs>() {
+        .Ok(args) => mcp.Tool.Result.text("service=${args.service} limit=${args.limit}")
+        .Err(bad) => mcp.Tool.Result.error(bad.format())
+    }
+}
+
+priv layer McpApp(server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>): http.App needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        mcp.http.register_routes(mut b, "/mcp", 1, 2, 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(server) { mut s =>
+            try {
+                let mcp.http.Outcome { response, event, stream_id, .. } = s.handle_http(req)?
+                if event is .Some(.CallTool { call }) && stream_id is .Some(id) {
+                    let _ = s.reply_tool(id, answer(call))
+                }
+                s.finish_http_response(move response)
+            } catch { _ => http.Response.status(500) }
+        }
+    }
+}
+
+fn run_stdio() -> u8 needs { std.sys.Stdio } {
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new("blood-lens-spike", "0.0.1"), catalog()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => { let _ = session.reply_tool(call.id, answer(call)) }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("mcp: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("mcp: $message"); 1 }
+    }
+}
+
+fn run_http() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let config = mcp.http.Server.Config { session: mcp.Session.Config.new("blood-lens-spike", "0.0.1") }
+    let server = try { mcp.http.Server.new(move config, catalog()?)? } catch {
+        _ => { std.sys.Stdio.eprintln("mcp: invalid server config"); return 1 }
+    }
+    let shared = std.sync.Shared.new_mutex(move server)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { McpApp(shared) } {
+        try { http.serve(4319)?; 0 } catch { _ => { std.sys.Stdio.eprintln("mcp: serve failed"); 1 } }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if (std.sys.Env.arg(0) ?? "") == "--http" { run_http() } else { run_stdio() }
+    }
+}

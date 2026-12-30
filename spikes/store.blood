@@ -1,0 +1,116 @@
+/// Spike 3: batched WAL ingest with an external-content FTS5 index over log bodies.
+namespace spikes.store
+
+const ROWS: i64 = 100_000
+const BATCH: i64 = 2_000
+
+const SCHEMA: str = "CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, sev INTEGER NOT NULL, service TEXT NOT NULL, body TEXT NOT NULL, attrs TEXT NOT NULL); CREATE INDEX logs_ts ON logs(ts); CREATE VIRTUAL TABLE logs_fts USING fts5(body, content='logs', content_rowid='id', tokenize='unicode61')"
+
+fn body_of(i: i64) -> str {
+    let word = match i % 5 {
+        0 => "payment authorised for order"
+        1 => "cache miss while loading profile"
+        2 => "connection reset by upstream peer"
+        3 => "retrying request after timeout"
+        _ => "user session refreshed"
+    }
+    "$word id=$i shard=${i % 97} latency=${i % 1301}ms"
+}
+
+fn end(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        .WrongOwner(orphan) => { bsqlite.internal.release_statement(move orphan); fail bsqlite.Error.Usage }
+    }
+}
+
+/// Turns user input into FTS5 phrases joined by AND, so no character in it is read as query syntax.
+fn phrases(input: str) -> str {
+    let out = ""
+    for word in input.split(" ") {
+        if word == "" { continue }
+        if out != "" { out.push(" AND ") }
+        out.push("\"${word.replace("\"", "\"\"")}\"")
+    }
+    out
+}
+
+/// Inserts all table rows, then all index rows, so each table's inserts stay contiguous.
+fn flush(mut db: bsqlite.Database, first: i64, count: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let rows = db.prepare("INSERT INTO logs(id,ts,sev,service,body,attrs) VALUES(?1,?2,?3,?4,?5,?6)")?
+    let wrote = try {
+        for i in first..first + count {
+            rows.bind(1, .Int(i))?
+            rows.bind(2, .Int(1_700_000_000_000_000_000 + i * 1_000_000))?
+            rows.bind(3, .Int(9 + i % 3 * 4))?
+            rows.bind(4, bsqlite.OwnedVal.text("svc-${i % 8}"))?
+            rows.bind(5, bsqlite.OwnedVal.text(body_of(i)))?
+            rows.bind(6, bsqlite.OwnedVal.text("{\"http.route\":\"/api/$i\",\"k8s.pod\":\"pod-${i % 40}\"}"))?
+            let _ = rows.step(mut db)?
+            rows.reset(mut db)?
+        }
+    }
+    end(move rows, mut db)?
+    wrote?
+    let index = db.prepare("INSERT INTO logs_fts(rowid,body) VALUES(?1,?2)")?
+    let indexed = try {
+        for i in first..first + count {
+            index.bind(1, .Int(i))?
+            index.bind(2, bsqlite.OwnedVal.text(body_of(i)))?
+            let _ = index.step(mut db)?
+            index.reset(mut db)?
+        }
+    }
+    end(move index, mut db)?
+    indexed?
+    let _ = db.exec("COMMIT")?
+}
+
+fn int_at(rows: bsqlite.RowSet) -> i64 {
+    if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? -1 } else { -1 }
+}
+
+fn ms_since(start: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - start) / 1_000_000).to_i64() }
+
+fn run(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let mode = db.query("PRAGMA journal_mode=WAL")?
+    std.sys.Stdio.eprintln("journal rows=${mode.len()}")
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec(SCHEMA)?
+    let start = std.sys.Clock.now()
+    let worst: i64 = 0
+    let next: i64 = 1
+    while next <= ROWS {
+        let t = std.sys.Clock.now()
+        flush(mut db, next, BATCH)?
+        let took = ms_since(t)
+        if took > worst { worst = took }
+        next += BATCH
+    }
+    let total = ms_since(start)
+    std.sys.Stdio.eprintln("ingest rows=$ROWS batch=$BATCH total_ms=$total rows_per_s=${ROWS * 1000 / total} worst_batch_ms=$worst")
+    for q in ["timeout", "peer upstream", "id=99999", "say \"hi\" OR (", "NEAR("] {
+        let t = std.sys.Clock.now()
+        let hits = db.query_params("SELECT count(*) FROM logs_fts WHERE logs_fts MATCH ?1", [bsqlite.OwnedVal.text(phrases(q))]) catch {
+            err => { std.sys.Stdio.eprintln("match [$q] error: ${bsqlite.error_text(err)}"); fail err }
+        }
+        std.sys.Stdio.eprintln("match [$q] hits=${int_at(hits)} ms=${ms_since(t)}")
+    }
+    let t = std.sys.Clock.now()
+    let page = db.query("SELECT l.id, l.body FROM logs_fts f JOIN logs l ON l.id=f.rowid WHERE logs_fts MATCH 'timeout' ORDER BY f.rowid DESC LIMIT 100")?
+    std.sys.Stdio.eprintln("newest page rows=${page.len()} ms=${ms_since(t)}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run("/tmp/spike.db") catch {
+            err => { std.sys.Stdio.eprintln("store spike failed: ${bsqlite.error_text(err)}"); return 1 }
+        }
+        0
+    }
+}

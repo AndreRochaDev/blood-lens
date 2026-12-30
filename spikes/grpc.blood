@@ -1,0 +1,113 @@
+/// Spike 2: plaintext h2c OTLP/gRPC receiver built on `http.H2Socket` and `grpc.Deframer`.
+///
+/// The packaged reactors do not fit: their handlers get no services and cannot hold a linear
+/// `Sink`. Owning the socket loop also lets the reply wait until the payload has been accepted.
+namespace spikes.grpc
+
+const MAX_MESSAGE: u64 = 4_194_304
+const MAX_PEERS: u64 = 8
+const IDLE_NS: u64 = 3_600_000_000_000
+
+struct Received { signal: str, payload: Vec<u8> }
+
+fn signal_of(path: [u8]) -> Option<str> {
+    if std.bytes.eq(path, b"/opentelemetry.proto.collector.trace.v1.TraceService/Export") { return .Some("traces") }
+    if std.bytes.eq(path, b"/opentelemetry.proto.collector.logs.v1.LogsService/Export") { return .Some("logs") }
+    if std.bytes.eq(path, b"/opentelemetry.proto.collector.metrics.v1.MetricsService/Export") { return .Some("metrics") }
+    .None
+}
+
+fn header(message: http.H2Message, name: [u8]) -> Vec<u8> {
+    for field in message.headers {
+        if std.bytes.eq(field.name.view_of(), name) { return field.value.clone() }
+    }
+    []
+}
+
+fn field(name: str, value: str) -> http.H2Field {
+    http.H2Field { name: std.bytes.of_str(name), value: std.bytes.of_str(value) }
+}
+
+/// Validates, unframes and decompresses one unary Export call, then queues it.
+fn accept_export(message: http.H2Message, sink: std.sync.Sink<Received>) fails { grpc.Status } {
+    let .Some(signal) = signal_of(header(message, b":path").view_of()) else {
+        fail grpc.Status.unimplemented("unknown method")
+    }
+    let wire = header(message, b"grpc-encoding")
+    let encoding: grpc.Compression = if wire.is_empty() { .Identity } else {
+        let .Some(known) = grpc.Compression.from_wire(wire.view_of()) else {
+            fail grpc.Status.unimplemented("unsupported grpc-encoding")
+        }
+        known
+    }
+    let deframer = grpc.Deframer.new(encoding, grpc.EnvelopeLimits { max_recv_message_bytes: MAX_MESSAGE })
+    let messages: Vec<Vec<u8>> = []
+    deframer.feed(message.body.view_of(), mut messages)?
+    deframer.finish()?
+    if messages.len() != 1 { fail grpc.Status.invalid_argument("expected exactly one message") }
+    let .Ok(payload) = try messages.pop() else { fail grpc.Status.internal("missing message") }
+    if sink.try_send(Received { signal, payload: move payload }) is .Err(_) {
+        fail grpc.Status.unavailable("ingest queue is full")
+    }
+}
+
+fn serve_peer(move peer: std.os.Fd, sink: std.sync.Sink<Received>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let config = http.H2Config { max_body: MAX_MESSAGE + 5, max_buffered: MAX_MESSAGE * 4 }
+    let .Ok(socket) = try http.H2Socket.accept(move peer, config) else { return }
+    defer http.H2Socket.close(move socket)
+    loop {
+        let event: Option<http.H2Event> = try { socket.next(std.sys.Clock.now() + IDLE_NS)? } catch { _ => return }
+        match event {
+            .None => return
+            .Some(.Message { stream, message }) => {
+                let reply: http.H2Message = try {
+                    accept_export(message, sink)?
+                    http.H2Message {
+                        headers: [field(":status", "200"), field("content-type", "application/grpc")]
+                        body: [0, 0, 0, 0, 0]
+                        trailers: [field("grpc-status", "0")]
+                    }
+                } catch {
+                    status => http.H2Message { headers: grpc.trailers_only_headers(status, grpc.Metadata.new()) }
+                }
+                let _ = try socket.respond(stream, move reply)
+            }
+            .Some(_) => ()
+        }
+    }
+}
+
+fn consume(ch: std.sync.Channel<Received>) needs { std.sys.Stdio } {
+    loop {
+        let .Ok(got) = try ch.recv() else { return }
+        std.sys.Stdio.eprintln("signal=${got.signal} bytes=${got.payload.len()}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let ch: std.sync.Channel<Received> = std.sync.Channel.new<Received>(1024)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(4317), std.sys.ListenOptions { backlog: 128 }) else {
+            std.sys.Stdio.eprintln("cannot listen on 127.0.0.1:4317")
+            return 1
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("listening on 127.0.0.1:4317")
+        scope {
+            let consumer = fork { consume(ch) }
+            std.tasks.for_n_unordered(MAX_PEERS, MAX_PEERS, |_i: u64| {
+                loop {
+                    let .Ok(peer) = try std.sys.Net.accept(listener) else { break }
+                    serve_peer(move peer, sink)
+                }
+            })
+            ch.close()
+            std.tasks.Task.join_ok(move consumer)
+        }
+        0
+    }
+}
