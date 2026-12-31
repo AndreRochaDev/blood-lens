@@ -4,6 +4,11 @@
 
 **See the logs, traces and metrics of everything running on your machine.**
 
+[![CI](https://github.com/AndreRochaDev/blood-lens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AndreRochaDev/blood-lens/actions/workflows/ci.yml?query=branch%3Amain)
+[![Release](https://img.shields.io/github/v/release/AndreRochaDev/blood-lens?include_prereleases&label=release&color=dc1f3a)](https://github.com/AndreRochaDev/blood-lens/releases)
+[![Blood 0.0.28](https://img.shields.io/badge/blood-0.0.28-dc1f3a)](https://github.com/anomalyco/blood)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 [Get started](#get-started) · [Send telemetry](#send-telemetry) · [Search](#search) · [AI agents](#ai-agents) · [Design](proposal.md)
 
 </div>
