@@ -1,0 +1,33 @@
+# Runs the tests in the same image that development uses, dev/Dockerfile.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IN_IMAGE: docker run --rm --init -v ${{ github.workspace }}:/work -v blood-cache:/root/.cache/blood blood-lens-dev
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -t blood-lens-dev - < dev/Dockerfile
+      - name: Unit tests
+        run: $IN_IMAGE bash -c 'set -e; for p in core store ingest web agent tui cli log; do echo "== $p"; blood test "lens.$p"; done'
+      - name: End-to-end tests
+        run: $IN_IMAGE bash dev/e2e.sh
