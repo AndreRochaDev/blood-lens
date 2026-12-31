@@ -18,11 +18,14 @@ pub struct Problem {
     pub service: str
     /// The name of the failed span. Empty for a log.
     pub span_name: str
-    /// Equal for messages that differ only in numbers, IDs and quoted text.
+    /// Equal when the messages differ only in numbers, IDs and quoted text, and the attributes name
+    /// the same status, route and exception.
     pub signature: u64
     pub severity: u8
     /// The newest message, in full.
     pub message: str
+    /// The attributes of the newest.
+    pub attributes: str
     pub count: u64
     pub first_ns: u64
     pub last_ns: u64
@@ -72,7 +75,7 @@ fn pile_logs(mut db: bsqlite.Database, services: Services, w: Window, min_severi
             let at = places.get_cloned(key) ?? piles.len()
             if at == piles.len() {
                 let _ = places.put(key, at)
-                piles.push(Pile { problem: Problem { service, span_name: "", signature, severity: 0, message: "", count: 0, first_ns: std.u64.MAX, last_ns: 0, traces: [] }, newest: 0, examples: [] })
+                piles.push(Pile { problem: Problem { service, span_name: "", signature, severity: 0, message: "", attributes: "{}", count: 0, first_ns: std.u64.MAX, last_ns: 0, traces: [] }, newest: 0, examples: [] })
             }
             piles[at].problem.count += count_at(rows, i, 2)
             piles[at].problem.first_ns = std.num.min(piles[at].problem.first_ns, count_at(rows, i, 3))
@@ -134,20 +137,21 @@ fn each_chunk(mut db: bsqlite.Database, columns: str, also: str, w: Window, unti
 
 fn failed_spans(mut db: bsqlite.Database, services: Services, w: Window, until: u64, mut out: Vec<Problem>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let places: Map<str, u64> = Map.new()
-    let complete = each_chunk(mut db, "resource_id, name, status_message, events, trace_id, start_ns", " AND status = 2", w, until, { rows =>
+    let complete = each_chunk(mut db, "resource_id, name, status_message, events, trace_id, start_ns, attributes", " AND status = 2", w, until, { rows =>
         for n in 0..rows.len() {
             // The newest first, so that the examples are the newest.
             let i = rows.len() - 1 - n
             let service = services.name(count_at(rows, i, 1))
             let name = text_at(rows, i, 2)
             let message = failure_of(text_at(rows, i, 3), text_at(rows, i, 4))
-            let signature = lens.core.signature(message)
+            let attributes = text_at(rows, i, 7)
+            let signature = lens.core.signature_with(message, attributes, true)
             let key = problem_key(service, name, signature)
             let at = places.get_cloned(key) ?? out.len()
             let start = count_at(rows, i, 6)
             if at == out.len() {
                 let _ = places.put(key, at)
-                out.push(Problem { service, span_name: name, signature, severity: lens.core.ERROR, message, count: 0, first_ns: start, last_ns: start, traces: [] })
+                out.push(Problem { service, span_name: name, signature, severity: lens.core.ERROR, message, attributes, count: 0, first_ns: start, last_ns: start, traces: [] })
             }
             out[at].count += 1
             out[at].first_ns = std.num.min(out[at].first_ns, start)
@@ -165,8 +169,9 @@ fn list_problems(mut db: bsqlite.Database, w: Window, min_severity: u8, until: u
     let items: Vec<Problem> = []
     for pile in piles {
         let p = pile.problem.clone()
-        let newest = db.query_params("SELECT body FROM logs WHERE id = ?1", [ns(pile.newest)])?
+        let newest = db.query_params("SELECT body, attributes FROM logs WHERE id = ?1", [ns(pile.newest)])?
         p.message = text_at(newest, 0, 0)
+        p.attributes = text_at(newest, 0, 1)
         for id in pile.examples { add_example(mut p.traces, trace_at(db.query_params("SELECT trace_id FROM logs WHERE id = ?1", [ns(id)])?, 0, 0)) }
         items.push(move p)
     }
@@ -178,6 +183,65 @@ fn list_problems(mut db: bsqlite.Database, w: Window, min_severity: u8, until: u
 /// What went wrong in `w`. `min_severity` is WARN or higher, since only those logs have a signature.
 pub fn Reader.problems(mut r: Reader, w: Window, min_severity: u8, max_ns: u64) -> Problems needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
     list_problems(mut r.db, w, std.num.max(min_severity, lens.core.WARN), std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}
+
+@derive(Copy, Eq)
+enum Kept { Logs, Spans }
+
+/// Looks at the logs or spans in `w`, a chunk at a time and the newest chunk first, and calls `take`
+/// with how many there are, or with the time of the `newest`, until it returns false. Returns
+/// whether that was within the time.
+fn each_total(mut db: bsqlite.Database, kept: Kept, newest: bool, w: Window, service: Option<str>, until: u64, take: u64 -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let also = if service is .Some(name) {
+        let ids = Services.load(mut db)?.ids(name)
+        if ids == "()" { return true }
+        " AND resource_id IN $ids"
+    } else { "" }
+    let (table, time) = if kept == .Logs { ("logs", "time_ns") } else { ("spans", "start_ns") }
+    let total = if newest { "max($time)" } else { "count(*)" }
+    let ends = db.query("SELECT min(rowid), max(rowid) FROM $table")?
+    let oldest = count_at(ends, 0, 0)
+    let end = count_at(ends, 0, 1) + 1
+    while oldest > 0 && end > oldest {
+        let from = std.num.max(end.saturating_sub(CHUNK), oldest)
+        let rows = db.query_params("SELECT $total FROM $table WHERE rowid >= $from AND rowid < $end AND $time >= ?1 AND $time <= ?2$also", [ns(w.since_ns), ns(w.until_ns)])?
+        if !take(count_at(rows, 0, 0)) { return true }
+        end = from
+        if end > oldest && std.sys.Clock.now() >= until { return false }
+    }
+    true
+}
+
+/// How much was recorded in a stretch of time.
+@derive(Copy, Eq, Show)
+pub struct Amount { pub logs: u64, pub spans: u64, pub complete: bool }
+
+fn count_in(mut db: bsqlite.Database, w: Window, service: Option<str>, until: u64) -> Amount needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let (logs, spans): (u64, u64) = (0, 0)
+    let all_logs = each_total(mut db, .Logs, false, w, service, until, { n => logs += n; true })?
+    let all_spans = each_total(mut db, .Spans, false, w, service, until, { n => spans += n; true })?
+    Amount { logs, spans, complete: all_logs && all_spans }
+}
+
+/// How much `service`, or every service, recorded in `w`.
+pub fn Reader.amount(mut r: Reader, w: Window, service: Option<str>, max_ns: u64) -> Amount needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    count_in(mut r.db, w, service, std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}
+
+fn newest_in(mut db: bsqlite.Database, w: Window, service: Option<str>, until: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let newest: u64 = 0
+    for kept in [Kept.Logs, .Spans] {
+        let _ = each_total(mut db, kept, true, w, service, until, { at => newest = std.num.max(newest, at); at == 0 })?
+    }
+    newest
+}
+
+/// The time of the last log or span before `end_ns` from `service`, or from every service. Records are
+/// taken to be stored roughly in the order of their times.
+pub fn Reader.last_before(mut r: Reader, end_ns: u64, service: Option<str>, max_ns: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let w = Window { until_ns: end_ns.saturating_sub(1) }
+    let at = newest_in(mut r.db, w, service, std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+    if at == 0 { .None } else { .Some(at) }
 }
 
 /// The value that `percent` percent of the sorted `values` do not exceed.

@@ -108,3 +108,18 @@ test "error signatures ignore numbers, IDs, quoted text and case" {
     assert signature("user 17 not allowed") != base
     assert signature("req 4f2a-99 failed") == signature("req 77 failed")
 }
+
+fn of(attributes: str) -> u64 { signature_with("request failed", attributes, false) }
+
+test "the status, route and exception tell errors with one message apart" {
+    let base = of("{\"url.path\":\"/users/17\",\"http.response.status_code\":404,\"n\":1}")
+    assert of("{\"http.status_code\":\"404\",\"http.target\":\"/users/98?page=2\"}") == base
+    assert of("{\"url.path\":\"/users/17\",\"http.response.status_code\":500}") != base
+    assert of("{\"url.path\":\"/nope\",\"http.response.status_code\":404}") != base
+    assert of("{\"url.path\":\"/a/b\",\"http.route\":\"/{x}/{y}\",\"http.status_code\":404}") == of("{\"http.route\":\"/{x}/{y}\",\"url.path\":\"/c/d\",\"http.status_code\":404}")
+    assert of("{\"exception.type\":\"Timeout\"}") != of("{\"exception.type\":\"Refused\"}")
+    // Without a status, the route is only where the logger was. For a span it is what failed.
+    let plain = signature("request failed")
+    assert of("{\"http.route\":\"/a\"}") == plain && of("{\"n\":1}") == plain && of("{}") == plain && of("damaged") == plain
+    assert signature_with("request failed", "{\"http.route\":\"/a\"}", true) != signature_with("request failed", "{\"http.route\":\"/b\"}", true)
+}

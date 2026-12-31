@@ -15,7 +15,7 @@
 
 > [!WARNING]
 > **blood-lens is early (`0.1.0`) and will change a lot, with no backward compatibility before 1.0.**
-> It is tested on Linux x86-64 only. macOS on Apple Silicon is meant to work too, but nobody has checked that yet. It is made for your own machine, not for production.
+> It is tested on Linux x86-64, and was tried once on a Mac with Apple Silicon. It is made for your own machine, not for production.
 
 blood-lens is a local viewer for [OpenTelemetry](https://opentelemetry.io) and plain log output, written in [Blood](https://github.com/anomalyco/blood). It is one program: no containers to set up, no account, no separate database.
 
@@ -40,9 +40,10 @@ Set up blood-lens on this computer and use it to look at the logs and traces of 
 It is a local viewer for logs, traces and metrics, with MCP tools for you.
 Ask me before you install anything or change files in this project.
 
-1. Check the computer. blood-lens is tested on Linux x86-64. macOS 15+ on Apple Silicon is
-   meant to work, but is not tested. Both need Clang 16+ and git; on a Mac they come with the
-   Xcode Command Line Tools. On Windows, stop and show me "Try it in Docker" in the README.
+1. Check the computer. blood-lens is tested on Linux x86-64, and was tried once on macOS 26 on
+   Apple Silicon; macOS 15+ is meant to work. Both need Clang 16+ and git; on a Mac they come
+   with the Xcode Command Line Tools. Blood and its build cache take about 2 GB. On Windows,
+   stop and show me "Try it in Docker" in the README.
 2. If the command `blood` is missing, install the Blood compiler:
      curl -fsSL https://blood-lang.org/install.sh | sh
      export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
@@ -80,9 +81,11 @@ export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/AndreRochaDev/blood-lens && cd blood-lens
 mkdir -p ~/.local/bin
-blood build --release lens.cli.main -o ~/.local/bin/blood-lens
+BLOOD_TOOLCHAIN_AUTO=1 blood build --release lens.cli.main -o ~/.local/bin/blood-lens
 blood-lens
 ```
+
+`BLOOD_TOOLCHAIN_AUTO=1` lets Blood download the compiler version that blood-lens needs. Blood and its build cache take about 2 GB. The `export` line only lasts for that terminal; to keep it, add it to `~/.zshrc` on a Mac or `~/.bashrc` on most Linux systems.
 
 Then open <http://127.0.0.1:4319>. To see something there right away, run the example shop in a second terminal, in the same directory:
 
@@ -94,7 +97,7 @@ blood run shop.main
 |---|---|
 | Linux x86-64 | Tested. Needs glibc 2.27+, Clang 16+ and an Intel Haswell or AMD Zen CPU or newer |
 | Linux arm64 | Not tested |
-| macOS 15+ on Apple Silicon | Not tested. Needs the Xcode Command Line Tools |
+| macOS 15+ on Apple Silicon | Built and tested once, on macOS 26.7 with an M5 Max. Needs the Xcode Command Line Tools |
 | Windows | Only in Docker, see below |
 
 ### Try it in Docker
@@ -191,10 +194,14 @@ Without `--scope user`, only the current directory gets the tools. Agents that c
 | `query_logs` | Logs that match a search |
 | `search_traces` | Slow or failed traces |
 | `get_trace_waterfall` | One trace as a tree, with its logs |
-| `diff_runs` | Which errors are new or gone since a change, and what became slower |
+| `diff_runs` | Which errors are new, gone or still there since a change, and what became slower |
 | `export_repro_bundle` | One trace as OpenTelemetry JSON, to keep as a test |
 
-The tools only read. They are tested with the MCP Python SDK, but not yet in everyday use with an agent.
+The tools only read. They are tested with the MCP Python SDK and were tried once with Claude Code, but are not yet in everyday use.
+
+Errors count as the same problem when their messages differ only in numbers, IDs and quoted text. A different HTTP status, route or exception type makes a different problem, if the attributes name it as OpenTelemetry does, such as `http.response.status_code`, `http.route` or `url.path`, and `exception.type`.
+
+`diff_runs` compares the time since a change with the last run before it. If that run was long, or took several tries, tell your agent to give its start as `before_since`.
 
 > [!NOTE]
 > Logs can contain text that other people wrote, and an agent will read it. blood-lens tells agents to treat it as data, but that is no guarantee.

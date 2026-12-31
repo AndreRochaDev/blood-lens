@@ -10,6 +10,8 @@ const BUDGET_NS: u64 = 2_000_000_000
 const MINUTE_NS: u64 = 60_000_000_000
 /// The longest message in a summary.
 const MESSAGE_BYTES: u64 = 500
+/// The most attributes of one record in a summary.
+const ATTRIBUTES_BYTES: u64 = 1000
 
 /// When a question was asked and when its answer is due, on two clocks.
 @derive(Copy)
@@ -57,6 +59,12 @@ fn put_window(mut out: str, w: lens.store.Window, now_ns: u64) {
 fn put_ms(mut out: str, ns: u64) {
     let us = ns / 1000
     if us % 1000 == 0 { std.text.push_u64(mut out, us / 1000) } else { std.text.push_f64_shortest(mut out, us.to_f64() / 1000.0) }
+}
+
+/// Appends the attributes of a record, or only their size when they are long.
+fn put_attributes(mut out: str, attributes: str) {
+    if attributes == "{}" { return }
+    if attributes.len() <= ATTRIBUTES_BYTES { out.push(",\"attributes\":$attributes") } else { out.push(",\"attributes_bytes\":${attributes.len()}") }
 }
 
 fn trace_id(text: str) -> lens.core.TraceId fails { Refused } {

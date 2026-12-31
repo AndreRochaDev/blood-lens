@@ -167,7 +167,7 @@ function drawServices() {
     item("All services", !chosen, el("span"), el("span"), services.reduce((n, s) => n + s.logs + s.spans, 0), 0, () => drop(active.query, SERVICE)),
     ...services.filter(s => fits(s.service)).map(s => {
       const on = chosen === s.service.toLowerCase();
-      return item(s.service, on, dot(s.service), sparkline(s.service), s.logs + s.spans, s.error_logs + s.error_spans,
+      return item(s.service, on, dot(s.service), sparkline(s.service), s.logs + s.spans, failures(s),
         () => { const rest = drop(active.query, SERVICE); return on ? rest : add(rest, "service:" + quote(s.service)); });
     }));
   if (at >= 0) $("services").children[at]?.firstChild.focus();

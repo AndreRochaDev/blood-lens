@@ -327,6 +327,8 @@ const day = d => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())
 const dayBefore = d => day(d) === day(new Date()) ? "" : day(d) + " ";
 const compact = n => n < 10000 ? String(n) : Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 const count = (n, one, many = one + "s") => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
+// A request that failed often has both an error log and a failed span, and is still one failure.
+const failures = t => Math.max(t.error_logs, t.error_spans);
 
 function took(ns) {
   ns = Number(ns);
@@ -956,7 +958,7 @@ class TracesPane {
   renew() { if (!this.list.root.scrollTop) this.load(); }
 
   drawRow(e, t) {
-    const d = new Date(t.start), errors = t.error_spans + t.error_logs;
+    const d = new Date(t.start), errors = failures(t);
     if (errors) e.classList.add("bad");
     const bar = el("span", { className: "bar-of" });
     bar.style.width = Math.max(1, t.duration_ns / this.longest * 100) + "%";
@@ -1631,7 +1633,7 @@ function drawServices() {
     item("All services", !chosen, el("span"), el("span"), services.reduce((n, s) => n + s.logs + s.spans, 0), 0, () => drop(active.query, SERVICE)),
     ...services.filter(s => fits(s.service)).map(s => {
       const on = chosen === s.service.toLowerCase();
-      return item(s.service, on, dot(s.service), sparkline(s.service), s.logs + s.spans, s.error_logs + s.error_spans,
+      return item(s.service, on, dot(s.service), sparkline(s.service), s.logs + s.spans, failures(s),
         () => { const rest = drop(active.query, SERVICE); return on ? rest : add(rest, "service:" + quote(s.service)); });
     }));
   if (at >= 0) $("services").children[at]?.firstChild.focus();

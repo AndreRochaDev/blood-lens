@@ -39,6 +39,43 @@ test "problems are grouped by shape and service, with examples" {
     }
 }
 
+test "failures with one message are told apart by status and path" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let spans: Vec<lens.core.Span> = []
+        for (i, path, status) in [(1u64, "/nope", 404u64), (2, "/users/17", 404), (3, "/users/98", 404), (4, "/users/98", 500)] {
+            let s = span(i, 1, 0, "request", 100 * i, 5)
+            s.status = .Error
+            s.attributes = "{\"url.path\":\"$path\",\"http.response.status_code\":$status}"
+            spans.push(move s)
+        }
+        let _ = disk.write([from("api", [], move spans)])?
+        let r = lens.store.Reader.open("/t.db")?
+        defer lens.store.Reader.close(move r)
+        let found = r.problems(lens.store.Window {}, lens.core.ERROR, std.u64.MAX)?.items
+        assert found.len() == 3
+        assert found[0].count == 1 && found[0].attributes.contains("500")
+        assert found[1].count == 2 && found[1].attributes == "{\"url.path\":\"/users/98\",\"http.response.status_code\":404}"
+    }
+}
+
+test "the end of the run before a moment is found" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let _ = disk.write([from("api", [log(100, 9, "a", 0), log(900, 9, "b", 0)], [span(1, 1, 0, "GET /", 300, 5)]), from("web", [log(500, 9, "c", 0)], [])])?
+        let r = lens.store.Reader.open("/t.db")?
+        defer lens.store.Reader.close(move r)
+        assert r.last_before(900, .None, std.u64.MAX)? == .Some(500)
+        assert r.last_before(900, .Some("API"), std.u64.MAX)? == .Some(300)
+        assert r.last_before(901, .Some("api"), std.u64.MAX)? == .Some(900)
+        assert r.last_before(100, .None, std.u64.MAX)? == .None && r.last_before(900, .Some("db"), std.u64.MAX)? == .None
+        assert r.amount(lens.store.Window {}, .None, std.u64.MAX)? == lens.store.Amount { logs: 3, spans: 1, complete: true }
+        assert r.amount(lens.store.Window { since_ns: 200, until_ns: 500 }, .Some("api"), std.u64.MAX)? == lens.store.Amount { logs: 0, spans: 1, complete: true }
+    }
+}
+
 test "timings count requests per service and spans per name" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let disk = lens.store.Disk.open("/t.db")?

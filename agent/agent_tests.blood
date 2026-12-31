@@ -127,8 +127,38 @@ test "two runs are compared" {
         fill("/t.db")?
         let diff = ask("diff_runs", example("diff_runs"))
         assert diff.contains("\"new_errors\":[{\"service\":\"api\",\"severity\":\"ERROR\",\"message\":\"disk is full\"")
-        assert diff.contains("\"more_new_errors\":0,\"resolved_errors\":[") && diff.contains("user 1 not found") && diff.contains("\"continuing_errors\":0")
+        assert diff.contains("\"more_new_errors\":0,\"resolved_errors\":[") && diff.contains("user 1 not found") && diff.contains("\"continuing_errors\":[],\"more_continuing_errors\":0") && !diff.contains("\"note\"")
         assert diff.contains("\"latency_changes\":[{\"service\":\"api\",\"span\":\"GET /\",\"before\":{\"count\":1,\"errors\":0,\"p50_ms\":10,\"p95_ms\":10},\"after\":{\"count\":1,\"errors\":0,\"p50_ms\":50,\"p95_ms\":50}}]")
+    }
+}
+
+/// One request that failed with the message every failed request has.
+fn refused(at: u64, trace: u64, path: str, status: u64) -> lens.core.Log {
+    let l = log(at, 17, "request failed", trace, 0)
+    l.attributes = "{\"url.path\":\"$path\",\"http.response.status_code\":$status}"
+    l.signature = lens.core.signature_with(l.body, l.attributes, false)
+    l
+}
+
+test "a fixed failure is noticed among others with the same message, even after a long pause" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let group = lens.core.Group { resource: lens.core.Resource { service: "todo" } }
+        for i in 0..5 { group.logs.push(refused(NOON + i, 1, "/nope", 404)) }
+        for i in 5..8 { group.logs.push(refused(NOON + i, 1, "/todos", 403)) }
+        // Four minutes of editing and building, then two more requests.
+        for i in 0..2 { group.logs.push(refused(NOON + 295 * SECOND + i, 2, "/todos", 403)) }
+        let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        let diff = ask("diff_runs", "{\"after_since\":\"10s\"}")
+        assert diff.contains("\"until\":\"2026-12-31T10:00:00.000000007Z\",\"logs\":8,\"spans\":0},\"after\":")
+        assert diff.contains("\"new_errors\":[],")
+        assert diff.contains("\"resolved_errors\":[{\"service\":\"todo\",\"severity\":\"ERROR\",\"message\":\"request failed\",\"attributes\":{\"url.path\":\"/nope\",\"http.response.status_code\":404},\"count\":5,")
+        assert diff.contains("\"continuing_errors\":[{") && diff.contains("\"count_before\":3,\"count\":2,") && !diff.contains("\"note\"")
+        assert ask("get_trace_waterfall", "{\"trace_id\":\"$ONE\"}").contains("{\"severity\":\"ERROR\",\"body\":\"request failed\",\"attributes\":{\"url.path\":\"/nope\",\"http.response.status_code\":404}}")
+        // Nothing to compare with is not the same as nothing wrong.
+        assert ask("diff_runs", "{\"after_since\":\"1h\"}").contains("\"note\":\"Nothing was recorded in the time before")
+        assert ask("diff_runs", "{\"after_since\":\"1s\"}").contains("\"note\":\"Nothing was recorded in the time after")
     }
 }
 

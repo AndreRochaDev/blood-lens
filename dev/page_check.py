@@ -189,6 +189,7 @@ with sync_playwright() as play:
         span(trace, "00000000000000a5", "00000000000000ff", "lost child", base, 900, 50)])
     post("logs", "web", [log("card declined\n  at charge (bank.js:12)", "ERROR", at=base + 850_000_000, trace=trace, span="00000000000000a3", **{"http.status_code": 402, "a b": "x y"})])
     wait(page, f"{SHOWN}.includes('card declined')")
+    check("a failure with a log and a span counts once", wait(page, "[...document.querySelectorAll('#services li .errors')].some(e => e.title === '1 error' && e.closest('li').querySelector('.name').innerText === 'web')"), page.inner_text("#services"))
     page.locator(".row:not([hidden])", has_text="card declined").click()
     check("a click opens the details", wait(page, "!document.getElementById('details').hidden") and "at charge (bank.js:12)" in page.inner_text("#details"), page.inner_text("#details"))
     check("with the resource", "host.name" in page.inner_text("#details"))

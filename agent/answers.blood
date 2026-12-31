@@ -48,13 +48,16 @@ fn list_services(mut r: lens.store.Reader, a: Asked, args: ServicesArgs) -> str 
     out
 }
 
-fn put_problem(mut out: str, rx: lens.core.Redactor, p: lens.store.Problem) {
+/// `before` is how often the same problem happened in an earlier run.
+fn put_problem(mut out: str, rx: lens.core.Redactor, p: lens.store.Problem, before: Option<u64>) {
     // Cleaned before it is cut, so that no part of a secret is left at the end.
     let message = rx.clean(p.message)
     out.push("{\"service\":${std.json.encode(p.service)},\"severity\":\"${lens.core.severity_name(p.severity)}\"")
     if p.span_name != "" { out.push(",\"span\":${std.json.encode(p.span_name)}") }
     out.push(",\"message\":${std.json.encode(lens.store.prefix(message, MESSAGE_BYTES))}")
     if message.len() > MESSAGE_BYTES { out.push(",\"message_bytes\":${message.len()}") }
+    put_attributes(mut out, p.attributes)
+    if before is .Some(n) { out.push(",\"count_before\":$n") }
     out.push(",\"count\":${p.count},\"first\":")
     lens.store.put_time(mut out, p.first_ns)
     out.push(",\"last\":")
@@ -78,7 +81,7 @@ fn tail_errors(mut r: lens.store.Reader, rx: lens.core.Redactor, a: Asked, args:
         if !same_service(args.service, p.service) { continue }
         if shown == limit { more += 1; continue }
         if shown > 0 { out.push(",") }
-        put_problem(mut out, rx, p)
+        put_problem(mut out, rx, p, .None)
         shown += 1
     }
     out.push("],\"more\":$more,\"complete\":${found.complete}}")

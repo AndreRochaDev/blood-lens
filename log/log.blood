@@ -53,6 +53,8 @@ pub fn queue() -> otel.http.Queue fails { otel.http.Error } { otel.http.Queue.ne
 /// To log to the terminal as well, put `log.Stderr(..)` right after `std.Log.Null`. The complete
 /// program is in `examples/shop`.
 ///
+/// A signal such as Ctrl-C ends the program before what is left can be sent.
+///
 /// A forked task does not inherit the active span: pass `span.context()` to `std.Log.span_at`.
 @inline
 pub fn run<R: ?Discard>(

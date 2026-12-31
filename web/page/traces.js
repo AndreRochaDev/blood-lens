@@ -68,7 +68,7 @@ class TracesPane {
   renew() { if (!this.list.root.scrollTop) this.load(); }
 
   drawRow(e, t) {
-    const d = new Date(t.start), errors = t.error_spans + t.error_logs;
+    const d = new Date(t.start), errors = failures(t);
     if (errors) e.classList.add("bad");
     const bar = el("span", { className: "bar-of" });
     bar.style.width = Math.max(1, t.duration_ns / this.longest * 100) + "%";

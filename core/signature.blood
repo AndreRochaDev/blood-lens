@@ -1,12 +1,10 @@
-/// Groups repeats of one error by the shape of its message.
+/// Groups repeats of one error by the shape of its message and what its attributes say went wrong.
 namespace lens.core
 
 fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b >= 128 }
 
-/// A hash of the first line with the parts that vary taken out: words holding a digit, and quoted
-/// text. "user 17 not found" and "User 98 not found" are the same error. Never returns 0.
-pub fn signature(message: [u8]) -> u64 {
-    let shape = std.bytes.Bytes.with_capacity(64)
+/// Appends the first line with the parts that vary taken out: words holding a digit, and quoted text.
+fn push_shape(message: [u8], mut shape: std.bytes.Bytes) {
     let at: u64 = 0
     while at < message.len() && at < 512 && message[at] != '\n' {
         let b = message[at]
@@ -32,8 +30,69 @@ pub fn signature(message: [u8]) -> u64 {
         }
         if varies { shape.push_byte('#') } else { for c in message[from..at] { shape.push_byte(std.text.ascii_lower(c)) } }
     }
+}
+
+/// A hash of the shape of a message. "user 17 not found" and "User 98 not found" are the same error.
+/// Never returns 0.
+pub fn signature(message: [u8]) -> u64 {
+    let shape = std.bytes.Bytes.with_capacity(64)
+    push_shape(message, mut shape)
+    std.num.max(std.hash.xxh64(shape, 0), 1)
+}
+
+/// What attributes say about an error, by their names in OpenTelemetry, old and new.
+@derive(std.Default)
+struct Mark { status: str = "", method: str = "", route: str = "", path: str = "", exception: str = "" }
+
+/// 404 and "404" are the same.
+fn words_of(f: std.json.Field) -> str fails { std.json.Bad } {
+    if f.value.kind()? == .Str { f.value.as_str()? } else { std.text.from_utf8_lossy(f.value.raw()?) }
+}
+
+fn read_mark(attributes: str) -> Mark {
+    let mark = Mark {}
+    let c = std.json.Cursor.new(attributes)
+    try {
+        while c.next_field()? is .Some(f) {
+            if f.key_eq("http.response.status_code") || f.key_eq("http.status_code") { mark.status = words_of(f)? }
+            else if f.key_eq("http.request.method") || f.key_eq("http.method") { mark.method = words_of(f)? }
+            else if f.key_eq("http.route") { mark.route = words_of(f)? }
+            else if f.key_eq("url.path") || f.key_eq("http.target") { mark.path = words_of(f)? }
+            else if f.key_eq("exception.type") || f.key_eq("error.type") { mark.exception = words_of(f)? }
+        }
+    } catch { std.json.Bad { .. } => () }
+    mark
+}
+
+fn push_mark(part: str, mut shape: std.bytes.Bytes) {
+    shape.push_byte(0)
+    shape.push_str(part)
+}
+
+/// The signature of an error with attributes. Loggers often write the same message for every failed
+/// request, so its status and route count as well, and so does the type of an exception. A path
+/// stands in for a missing route, without the parts that vary.
+///
+/// `is_request` says that a route describes the error itself. Otherwise only a status shows that:
+/// a logger may add the route to everything it writes, and one lost database is one error on all.
+pub fn signature_with(message: [u8], attributes: str, is_request: bool) -> u64 {
+    if attributes == "{}" { return signature(message) }
+    let mark = read_mark(attributes)
+    if mark.status == "" && !is_request { mark.method = ""; mark.route = ""; mark.path = "" }
+    if mark.status == "" && mark.method == "" && mark.route == "" && mark.path == "" && mark.exception == "" { return signature(message) }
+    let shape = std.bytes.Bytes.with_capacity(128)
+    push_shape(message, mut shape)
+    push_mark(mark.status, mut shape)
+    push_mark(mark.method, mut shape)
+    push_mark(mark.exception, mut shape)
+    push_mark(mark.route, mut shape)
+    if mark.route == "" {
+        let end: u64 = 0
+        while end < mark.path.len() && mark.path.byte(end) != '?' { end += 1 }
+        push_shape(mark.path[..end], mut shape)
+    }
     std.num.max(std.hash.xxh64(shape, 0), 1)
 }
 
 /// Fills in the signature of a log that is WARN or worse.
-fn sign(mut log: Log) { if log.severity >= WARN { log.signature = signature(log.body) } }
+fn sign(mut log: Log) { if log.severity >= WARN { log.signature = signature_with(log.body, log.attributes, false) } }

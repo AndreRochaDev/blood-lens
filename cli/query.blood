@@ -87,7 +87,7 @@ fn traces(a: TracesArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         let row = rows[rows.len() - 1 - i]
         let start = ""
         put_time(mut start, Look { color: false, ..look }, row.start_ns, day)
-        t.rows.push([row.trace.to_hex(), move start, duration(row.duration_ns), "${row.spans}", "${row.logs}", "${row.error_spans + row.error_logs}", plain(row.service), if row.root_name == "" { "(root span not received)" } else { plain(row.root_name) }])
+        t.rows.push([row.trace.to_hex(), move start, duration(row.duration_ns), "${row.spans}", "${row.logs}", "${std.num.max(row.error_spans, row.error_logs)}", plain(row.service), if row.root_name == "" { "(root span not received)" } else { plain(row.root_name) }])
     }
     let out = ""
     put_table(mut out, look, t)

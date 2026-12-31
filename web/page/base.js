@@ -51,6 +51,8 @@ const day = d => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())
 const dayBefore = d => day(d) === day(new Date()) ? "" : day(d) + " ";
 const compact = n => n < 10000 ? String(n) : Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 const count = (n, one, many = one + "s") => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
+// A request that failed often has both an error log and a failed span, and is still one failure.
+const failures = t => Math.max(t.error_logs, t.error_spans);
 
 function took(ns) {
   ns = Number(ns);

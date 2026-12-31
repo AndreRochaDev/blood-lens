@@ -71,6 +71,7 @@ fn put_note(mut out: str, rx: lens.core.Redactor, row: lens.store.Row) {
     let body = rx.clean(row.log.body)
     out.push("{\"severity\":\"${lens.core.severity_name(row.log.severity)}\",\"body\":${std.json.encode(lens.store.prefix(body, MESSAGE_BYTES))}")
     if body.len() > MESSAGE_BYTES { out.push(",\"body_bytes\":${body.len()}") }
+    put_attributes(mut out, row.log.attributes)
     out.push("}")
 }
 
@@ -120,9 +121,7 @@ fn put_waterfall(mut out: str, rx: lens.core.Redactor, id: lens.core.TraceId, t:
         out.push(",\"duration_ms\":")
         put_ms(mut out, s.duration_ns())
         if s.status == .Error { out.push(",\"error\":${std.json.encode(lens.store.prefix(rx.clean(lens.store.failure_of(s.status_message, s.events)), MESSAGE_BYTES))}") }
-        if s.attributes != "{}" {
-            if s.attributes.len() <= 1000 { out.push(",\"attributes\":${s.attributes}") } else { out.push(",\"attributes_bytes\":${s.attributes.len()}") }
-        }
+        put_attributes(mut out, s.attributes)
         if with_logs { put_notes(mut out, rx, t, index, .Some(p.at)) }
         out.push("}")
     }

@@ -56,8 +56,11 @@ pub fn main() -> u8 fails { otel.Error, otel.http.Error } {
 
 - **Keep the program in a function of its own**, like `serve` here, and set up things such as a database or an HTTP router inside it. Set up directly in the closure of `run`, the compiler refuses them: `cannot be captured by a parallel task closure`.
 - **Read arguments and environment variables before `run`.** `std.sys.Env` and `std.sys.Signals` can't be used inside it either.
-- **Handle errors inside the closure** if the program can fail in more than one way, for example with `try { ... } catch { ... }`.
+- **Handle errors inside the closure** if the program can fail in more than one way, for example with `try { ... } catch { ... }`. Log the error there too: a `catch` that ignores it hides why the program stopped.
 - **In a forked task**, pass `span.context()` to `std.Log.span_at`. A forked task does not inherit the active span.
+- **Name what failed in the attributes**, such as `http.response.status_code` with `http.route` or `url.path`, or `exception.type`. blood-lens then tells failures apart even when they all have the same message. Numbers in a message don't count: "failed with 404" and "failed with 500" are the same error.
+- **For an HTTP server**, add `std.Log` to the `needs` of the layer that handles requests. If its handler returns early in many places, move the body into a function, so that one span and one log can wrap it.
+- **Let the program end by itself.** When Ctrl-C or another signal ends it, up to the last tenth of a second of logs is lost, without a warning. What is left is only sent when `run` returns.
 - **To log to the terminal as well**, put `log.Stderr(..)` right after `std.Log.Null`, and add the package `log`.
 
 [`examples/shop`](../examples/shop/main.blood) is a complete program.
