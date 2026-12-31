@@ -246,6 +246,9 @@ with sync_playwright() as play:
     check("traces can be searched", page.evaluate(f"{ROWS}.length") == 1 and "GET /buy" in page.evaluate(SHOWN), page.evaluate(SHOWN))
     page.locator(".row:not([hidden])", has_text="GET /buy").click()
     check("a click opens one", wait(page, f"{SHOWN}.includes('POST bank')"))
+    page.locator(".row:not([hidden])", has_text="POST bank").click()
+    page.wait_for_timeout(200)
+    check("a span without children or logs offers only what it has", page.evaluate("[...document.querySelector('#details .actions').childNodes].map(n => n.textContent)") == ["Copy as JSON"], page.inner_text("#details .actions"))
 
     # --- Split view ---
     page = open_page("?logs=service:shop&logs=service:web", width=1500)
