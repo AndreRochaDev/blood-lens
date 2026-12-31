@@ -1,0 +1,72 @@
+namespace lens.store.digest_tests
+
+fn log(at: u64, severity: u8, move body: str, trace: u64) -> lens.core.Log {
+    lens.core.Log { time_ns: at, observed_ns: at, severity, trace: lens.core.TraceId { lo: trace }, signature: if severity >= lens.core.WARN { lens.core.signature(body) } else { 0 }, body }
+}
+
+fn span(trace: u64, id: u64, parent: u64, move name: str, start: u64, took: u64) -> lens.core.Span {
+    lens.core.Span { trace: lens.core.TraceId { lo: trace }, span: lens.core.SpanId { value: id }, parent: lens.core.SpanId { value: parent }, name, start_ns: start, end_ns: start + took }
+}
+
+fn from(move service: str, move logs: Vec<lens.core.Log>, move spans: Vec<lens.core.Span>) -> lens.core.Batch {
+    lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service }, logs, spans }] }
+}
+
+test "problems are grouped by shape and service, with examples" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let failed = span(9, 1, 0, "GET /pay", 400, 5)
+        failed.status = .Error
+        failed.events = "[{\"time_ns\":1,\"name\":\"exception\",\"attributes\":{\"exception.message\":\"card 7 declined\"}}]"
+        let _ = disk.write([
+            from("api", [log(100, 17, "user 1 not found", 1), log(200, 17, "user 22 not found", 2), log(210, 9, "fine", 0), log(220, 13, "slow", 0)], [move failed])
+            from("web", [log(300, 17, "user 3 not found", 3)], [])
+        ])?
+        let r = lens.store.Reader.open("/t.db")?
+        defer lens.store.Reader.close(move r)
+        let all = r.problems(lens.store.Window {}, lens.core.ERROR, std.u64.MAX)?
+        assert all.complete
+        assert all.items.len() == 3
+        assert all.items[0].span_name == "GET /pay" && all.items[0].message == "card 7 declined"
+        assert all.items[1].service == "web" && all.items[1].count == 1
+        let api = all.items[2]
+        assert api.service == "api" && api.count == 2 && api.message == "user 22 not found" && api.first_ns == 100 && api.last_ns == 200
+        assert api.traces == [lens.core.TraceId { lo: 2 }, lens.core.TraceId { lo: 1 }]
+        assert r.problems(lens.store.Window {}, lens.core.WARN, std.u64.MAX)?.items.len() == 4
+        let part = r.problems(lens.store.Window { since_ns: 150, until_ns: 250 }, lens.core.ERROR, std.u64.MAX)?
+        assert part.items.len() == 1 && part.items[0].count == 1
+    }
+}
+
+test "timings count requests per service and spans per name" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let spans: Vec<lens.core.Span> = []
+        for i in 1..=100 { spans.push(span(i, 1, 0, "GET /", 1000, i)); spans.push(span(i, 2, 1, "query", 1000, 1)) }
+        let _ = disk.write([from("api", [], move spans)])?
+        let r = lens.store.Reader.open("/t.db")?
+        defer lens.store.Reader.close(move r)
+        assert r.request_timings(lens.store.Window {}, std.u64.MAX)?.items == [lens.store.Timing { service: "api", name: "", count: 100, errors: 0, p50_ns: 50, p95_ns: 95 }]
+        let names = r.span_timings(lens.store.Window {}, std.u64.MAX)?.items
+        assert names.len() == 2 && names[0].name == "GET /" && names[1].count == 100 && names[1].p95_ns == 1
+        assert r.span_timings(lens.store.Window { since_ns: 1001 }, std.u64.MAX)?.items.is_empty()
+    }
+}
+
+test "a search that runs out of time says so" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let logs: Vec<lens.core.Log> = []
+        for i in 0..2000 { logs.push(log(i, 9, if i == 0 { "needle" } else { "hay" }, 0)) }
+        let _ = disk.write([from("api", move logs, [])])?
+        let r = lens.store.Reader.open("/t.db")?
+        defer lens.store.Reader.close(move r)
+        let q = lens.store.LogQuery { filter: lens.core.Filter.parse("needle")? }
+        assert r.search_within(q, 0)? == lens.store.Found { rows: [], complete: false }
+        let found = r.search_within(q, std.u64.MAX)?
+        assert found.complete && found.rows.len() == 1
+    }
+}

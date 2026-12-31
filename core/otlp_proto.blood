@@ -1,4 +1,4 @@
-/// Decodes OTLP/Protobuf export requests for logs and traces.
+/// Decodes OTLP/Protobuf export requests.
 namespace lens.core
 
 /// A payload that cannot be decoded at all. `at` is a byte offset.
@@ -334,9 +334,9 @@ fn read_span(rx: Redactor, message: proto.Reader, data: [u8], scope: str) -> Opt
 }
 
 @derive(Copy, Eq)
-enum Signal { Logs, Traces }
+enum Signal { Logs, Traces, Metrics }
 
-/// Both requests nest the same way: resource groups (1) hold a resource (1) and scope groups (2),
+/// All requests nest the same way: resource groups (1) hold a resource (1) and scope groups (2),
 /// which hold a scope (1) and records (2). Fields may come in any order.
 fn read_groups(rx: Redactor, data: [u8], d: Decoding, signal: Signal) -> Batch fails { proto.Error } {
     let batch = Batch {}
@@ -364,11 +364,12 @@ fn read_groups(rx: Redactor, data: [u8], d: Decoding, signal: Signal) -> Batch f
                         .Some(span) => group.spans.push(move span)
                         .None => batch.rejected += 1
                     }
+                    .Metrics => take_metric(mut batch, mut group, read_metric(rx, message, data, scope, d)?)
                 }
             }
         }
         if group.resource.service == "" { group.resource.service = UNKNOWN_SERVICE.clone() }
-        if group.logs.len() + group.spans.len() > 0 { batch.groups.push(move group) }
+        if !group.is_empty() { batch.groups.push(move group) }
     }
     batch
 }

@@ -93,19 +93,17 @@ fn is_local_origin(origin: str) -> bool {
 /// Returns how many records were dropped, and why.
 fn store(rx: lens.core.Redactor, route: u32, enc: Encoding, data: [u8]) -> (u64, str) needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {
     let d = lens.core.Decoding { received_ns: std.sys.Clock.wall().ns.to_u64(), max_bytes: MAX_BODY }
-    if route == METRICS {
-        let points = if enc == .Protobuf { lens.core.count_metric_points(data, d)? } else { lens.core.count_metric_points_json(data)? }
-        return (points, "blood-lens does not store metrics yet")
-    }
     let batch = match (route, enc) {
         (LOGS, .Protobuf) => lens.core.decode_logs(rx, data, d)?
         (LOGS, .Json) => lens.core.decode_logs_json(rx, data, d)?
+        (METRICS, .Protobuf) => lens.core.decode_metrics(rx, data, d)?
+        (METRICS, .Json) => lens.core.decode_metrics_json(rx, data, d)?
         (_, .Protobuf) => lens.core.decode_traces(rx, data, d)?
         (_, .Json) => lens.core.decode_traces_json(rx, data, d)?
     }
     let rejected = batch.rejected
     if batch.len() > 0 && !Intake.offer(move batch) { fail Refused { status: 503, reason: "blood-lens is busy, retry" } }
-    (rejected, "records with an invalid trace or span ID were dropped")
+    (rejected, if route == METRICS { "metrics without a name were dropped" } else { "records with an invalid trace or span ID were dropped" })
 }
 
 fn unpack_and_receive(rx: lens.core.Redactor, req: http.Request, enc: Encoding) -> http.Response needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {

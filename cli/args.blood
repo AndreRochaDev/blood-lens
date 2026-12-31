@@ -90,9 +90,42 @@ struct ErrorsArgs {
     from: Where,
 }
 
+@derive(cli.Command)
+struct MetricsArgs {
+    @cli.Command(last_wins: true, value_name: "AGE", help: "Only the last 30s, 15m, 2h or 7d")
+    since: Option<str>,
+    @cli.Command(short: "s", last_wins: true, value_name: "NAME", help: "Only metrics of this service")
+    service: Option<str>,
+    from: Where,
+    @cli.Command(positional: true, value_name: "NAME", help: "Part of the name of a metric")
+    name: Option<str>,
+}
+
+@derive(cli.Command)
+struct ExportArgs {
+    from: Where,
+    @cli.Command(positional: true, value_name: "TRACE_ID", help: "The 32 hex digits of a trace ID")
+    id: str,
+}
+
+@derive(cli.Command)
+struct SaveArgs {
+    from: Where,
+    @cli.Command(positional: true, value_name: "FILE", help: "The file to create")
+    file: str,
+}
+
+@derive(cli.Command)
+struct OpenArgs {
+    @cli.Command(last_wins: true, default: "4319", value_name: "PORT", help: "Port for the page, on this machine only")
+    ui_port: u16,
+    @cli.Command(positional: true, value_name: "FILE", help: "A file from `blood-lens save` or --db")
+    file: str,
+}
+
 /// See the logs and traces of the programs on this machine
 @derive(cli.Command)
-@cli.Command(name: "blood-lens", version: "blood-lens 0.1.0", after_help: "Examples:\n  my-app 2>&1 | blood-lens --service api        collect what a program prints\n  blood-lens --wrap api -- cargo run            the same, and keep its exit code\n  blood-lens                                    receive OpenTelemetry on ports 4317 (gRPC) and 4318 (HTTP)\n  my-app 2>&1 | blood-lens --tui                watch and search live\n  blood-lens logs 'level>=warn timeout'         search what is collected so far\n  blood-lens logs -f service=api                follow new logs\n\nA search is made of words, \"phrases\", /regex/, level>=warn, service=api, trace:ID and @key=value,\njoined by spaces or OR, with - in front to exclude. A word matches the start of a word.")
+@cli.Command(name: "blood-lens", version: "blood-lens 0.1.0", after_help: "Examples:\n  my-app 2>&1 | blood-lens --service api        collect what a program prints\n  blood-lens --wrap api -- cargo run            the same, and keep its exit code\n  blood-lens                                    receive OpenTelemetry on ports 4317 (gRPC) and 4318 (HTTP)\n  my-app 2>&1 | blood-lens --tui                watch and search live\n  blood-lens logs 'level>=warn timeout'         search what is collected so far\n  blood-lens logs -f service=api                follow new logs\n  claude mcp add blood-lens -- blood-lens mcp   let an AI agent search too\n\nA search is made of words, \"phrases\", /regex/, level>=warn, service=api, trace:ID and @key=value,\njoined by spaces or OR, with - in front to exclude. A word matches the start of a word.")
 enum Cmd {
     @cli.Command(root: true, help: "See the logs and traces of the programs on this machine")
     Serve(ServeArgs),
@@ -106,4 +139,14 @@ enum Cmd {
     Services(Where),
     /// List different errors, with how often each happened
     Errors(ErrorsArgs),
+    /// List metrics, with their latest value and how they went
+    Metrics(MetricsArgs),
+    /// Print one trace as OTLP JSON: its spans on the first line, its logs on the second
+    Export(ExportArgs),
+    /// Save everything collected so far to a file
+    Save(SaveArgs),
+    /// Show a saved file in the browser, without collecting anything
+    Open(OpenArgs),
+    /// Answer an AI agent over MCP on standard input and output
+    Mcp(Where),
 }

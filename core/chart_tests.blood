@@ -1,0 +1,138 @@
+namespace lens.core
+
+const S: u64 = 1_000_000_000
+
+fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { (x - b).abs() <= b.abs() * 1e-6 + 1e-9 } else { false } }
+
+fn plot(kind: MetricKind, delta: bool, frame: Frame, points: [Point]) -> Series {
+    let s = Series.new(kind, delta, frame)
+    for p in points { s.push(p.clone()) }
+    s
+}
+
+fn at(second: u64, value: f64) -> Point { Point { time_ns: second * S, value } }
+
+test "a chart has as many steps as fit, of a second or more" {
+    assert Frame.over(0, 60 * S, 120) == Frame { from_ns: 0, step_ns: S, steps: 60 }
+    assert Frame.over(5, 5 + 240 * S, 120) == Frame { from_ns: 5, step_ns: 2 * S, steps: 120 }
+    assert Frame.over(5, 5, 120).steps == 1 && Frame.over(9, 5, 0).steps == 1
+}
+
+test "a counter shows how fast it grows, also when points are far apart" {
+    let frame = Frame { from_ns: 100 * S, step_ns: 10 * S, steps: 6 }
+    // The first point is from before the chart, and the program was restarted at 140.
+    let restarted = Point { start_ns: 140 * S, ..at(150, 30.0) }
+    let v = plot(.Counter, false, frame, [at(90, 1000.0), at(120, 1060.0), at(130, 1060.0), restarted]).values()
+    assert near(v[0], 2.0) && near(v[1], 2.0) && near(v[2], 0.0) && v[3] == .None && near(v[4], 3.0) && v[5] == .None
+    // Without a start, a value that falls tells of a restart as well.
+    let v = plot(.Counter, false, frame, [at(100, 50.0), at(110, 20.0)]).values()
+    assert near(v[0], 2.0)
+    // One point alone says something only if we know since when it counts.
+    assert plot(.Counter, false, frame, [at(110, 20.0)]).values().all(|v| v == .None)
+    assert near(plot(.Counter, false, frame, [Point { start_ns: 100 * S, ..at(110, 20.0) }]).values()[0], 2.0)
+    // The same with only what is new in each point.
+    let v = plot(.Counter, true, frame, [at(100, 5.0), at(120, 60.0), at(130, 10.0)]).values()
+    assert near(v[1], 3.0) && near(v[2], 1.0)
+}
+
+test "a level lasts until the next one, but not while the program is away" {
+    let frame = Frame { from_ns: 0, step_ns: 10 * S, steps: 100 }
+    let v = plot(.Gauge, false, frame, [at(5, 4.0), at(20, 8.0), at(900, 2.0)]).values()
+    assert near(v[0], 4.0) || near(v[0], (4.0 * 1.0 + 8.0 * 5.0e9) / (1.0 + 5.0e9))
+    assert near(v[1], 8.0) && v[2] == .None && v[50] == .None && near(v[90], 2.0)
+    // Totals that go up and down add up, gauges do not.
+    let one = Frame { from_ns: 0, step_ns: 10 * S, steps: 1 }
+    for (kind, want) in [(MetricKind.Total, 12.0f64), (MetricKind.Gauge, 6.0f64)] {
+        let t = Together.new(kind, one)
+        t.add(plot(kind, false, one, [at(3, 4.0)]))
+        t.add(plot(kind, false, one, [at(3, 8.0)]))
+        assert near(t.values()[0], want)
+    }
+}
+
+fn measured(second: u64, counts: [u64], sum: f64) -> Point {
+    let total: u64 = 0
+    let copy: Vec<u64> = []
+    for c in counts { total += c; copy.push(c) }
+    Point { time_ns: second * S, value: sum, count: total, buckets: Buckets.checked([0.1, 0.2, 0.4], move copy) }
+}
+
+test "a histogram shows rate, mean and quantiles of what is new" {
+    let frame = Frame { from_ns: 0, step_ns: 10 * S, steps: 2 }
+    // First a hundred fast ones, then ten slow ones.
+    let s = plot(.Histogram, false, frame, [measured(0, [0, 0, 0, 0], 0.0), measured(10, [100, 0, 0, 0], 5.0), measured(20, [100, 0, 10, 0], 8.0)])
+    let t = Together.new(.Histogram, frame)
+    t.add(s)
+    let (rate, mean, half, most) = (t.values(), t.means(), t.quantiles(0.5), t.quantiles(0.95))
+    assert near(rate[0], 10.0) && near(rate[1], 1.0) && near(mean[0], 0.05) && near(mean[1], 0.3)
+    assert near(half[0], 0.05) && near(most[0], 0.095) && near(half[1], 0.3) && near(most[1], 0.39)
+    // What is above the last bound may be of any size, unless the largest is known.
+    let t = Together.new(.Histogram, frame)
+    t.add(plot(.Histogram, true, frame, [measured(5, [0, 0, 0, 4], 9.0)]))
+    assert near(t.quantiles(0.5)[0], 0.4)
+    let t = Together.new(.Histogram, frame)
+    t.add(plot(.Histogram, true, frame, [Point { low: .Some(0.6), high: .Some(0.6), ..measured(5, [0, 0, 0, 1], 0.6) }, Point { low: .Some(0.02), high: .Some(0.03), ..measured(15, [2, 0, 0, 0], 0.05) }]))
+    assert near(t.quantiles(0.95)[0], 0.6) && near(t.quantiles(0.5)[1], 0.025) && near(t.quantiles(1.0)[1], 0.03)
+}
+
+test "an exponential histogram that merged its buckets loses nothing" {
+    // The same measurements at scale 1, and then with four new ones at scale 0.
+    let before = Point { time_ns: 0, count: 6, buckets: from_exponential(1, Side {}, 0, 0.0, Side { offset: 0, counts: [1, 2, 3] }) }
+    let now = Point { time_ns: 10 * S, count: 10, buckets: from_exponential(0, Side {}, 0, 0.0, Side { offset: 0, counts: [3, 3, 4] }) }
+    let new = added(.Histogram, false, .Some(before), now)
+    assert new.count == 4.0 && new.pieces.len() == 1
+    assert new.pieces[0].count == 4.0 && near(.Some(new.pieces[0].low), 4.0) && near(.Some(new.pieces[0].high), 8.0)
+}
+
+/// How many measurements in `sorted` are at most `x`.
+fn rank(sorted: [f64], x: f64) -> f64 { let n: f64 = 0.0; for v in sorted { if v <= x { n += 1.0 } }; n }
+
+test "charts keep the total, and quantiles stay in the right bucket" (seed: u64, mut t: std.Tape) {
+    // Random measurements, reported at random times, in either way of counting.
+    let delta = t.bool()
+    let bounds: Vec<f64> = [0.5, 1.0, 2.0, 4.0, 8.0]
+    let all: Vec<f64> = []
+    let known = t.bool()
+    let (low, high): (Option<f64>, Option<f64>) = (.None, .None)
+    let points: Vec<Point> = [Point { time_ns: 100 * S, buckets: Buckets.checked(bounds.clone(), [0, 0, 0, 0, 0, 0]) }]
+    let (time, sum, counts): (u64, f64, Vec<u64>) = (100 * S, 0.0, [0, 0, 0, 0, 0, 0])
+    let start = time
+    for _ in 0..1 + t.pick(6) {
+        time += 1 + t.pick(30_000) * 1_000_000
+        if delta { sum = 0.0; low = .None; high = .None; for i in 0..6 { counts[i] = 0 } }
+        for _ in 0..t.pick(5) {
+            let v = t.pick(8000).to_f64() / 1000.0
+            all.push(v)
+            sum += v
+            if known { low = .Some(std.num.min(low ?? v, v)); high = .Some(std.num.max(high ?? v, v)) }
+            let k: u64 = 0
+            while k < 5 && v > bounds[k] { k += 1 }
+            counts[k] += 1
+        }
+        let n: u64 = 0
+        for c in counts { n += c }
+        points.push(Point { time_ns: time, value: sum, count: n, buckets: Buckets.checked(bounds.clone(), counts.clone()), low, high })
+    }
+    let one = Frame { from_ns: start, step_ns: time - start, steps: 1 }
+    let together = Together.new(.Histogram, one)
+    together.add(plot(.Histogram, delta, one, points))
+    let seconds = std.num.max((time - start).to_f64() / 1e9, 1.0)
+    assert near(together.values()[0], all.len().to_f64() / seconds)
+    // Many steps hold the same amount as one.
+    let many = Frame { from_ns: start, step_ns: (time - start) / (1 + t.pick(9)) + 1, steps: 10 }
+    let total: f64 = 0.0
+    for g in plot(.Histogram, delta, many, points).steps { total += g.count }
+    assert near(.Some(total), all.len().to_f64())
+    for q in [0.5f64, 0.95, 0.99] {
+        let found = together.quantiles(q)[0]
+        assert (found is .None) == all.is_empty()
+        if found is .Some(x) {
+            // The true quantile lies in the bucket that `x` is in.
+            let k: u64 = 0
+            while k < 5 && x > bounds[k] * (1.0 + 1e-9) { k += 1 }
+            let below = if k == 0 { 0.0 } else { rank(all, bounds[k - 1]) }
+            let wanted = q * all.len().to_f64()
+            assert below <= wanted + 1e-6 && (k == 5 || rank(all, bounds[k]) >= wanted - 1e-6)
+        }
+    }
+}

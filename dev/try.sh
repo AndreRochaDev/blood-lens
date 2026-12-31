@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs blood-lens in Docker with sample logs and traces, for machines that Blood does not build on.
+# Runs blood-lens in Docker with sample logs, traces and metrics, for machines that Blood does not build on.
 # The page is then at http://127.0.0.1:4319, and programs on this machine can send OpenTelemetry to
 # ports 4317 (gRPC) and 4318 (HTTP). Only this machine can reach them. Ctrl-C ends it.
 #

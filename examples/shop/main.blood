@@ -1,0 +1,51 @@
+/// A shop with one customer. `shop 5000` makes that customer buy 5,000 things.
+namespace shop
+
+/// The shop itself. It only knows `std.Log`, not where the logs go.
+fn checkout(items: u64) needs { std.Log, std.tasks.Tasks } {
+    let span = std.Log.span("checkout", [.Str("cart", "42")])
+    for i in 0..items { std.Log.info("item priced", [.Uint("item", i)]) }
+    let parent = span.context()
+    scope {
+        // A forked task does not inherit the active span, so it gets the parent by hand.
+        let payment = fork { pay(parent) }
+        payment.join_ok()
+    }
+    span.mark_error()
+    span.end()
+}
+
+fn pay(parent: Option<std.log.SpanContext>) needs { std.Log } {
+    let span = std.Log.span_at(.Info, "shop.payment", parent, "charge card")
+    std.Log.error("card declined", [.Str("password", "hunter2"), .Uint("code", 51)])
+    span.mark_error()
+    span.end()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let items = if args.is_empty() { 3 } else { std.text.parse_u64(args[0]) ?? 3 }
+        let begun = std.sys.Clock.now()
+        let dropped: Option<u64> = try open_shop(items)
+        let .Some(dropped) = dropped else {
+            std.sys.Stdio.eprintln("shop: the OTEL_ variables hold something that cannot be used")
+            return 1
+        }
+        std.sys.Stdio.eprintln("closed after ${(std.sys.Clock.now() - begun) / 1_000_000} ms, $dropped events dropped")
+        0
+    }
+}
+
+/// Runs the shop with everything it logs going to BloodLens, and only errors to the terminal.
+fn open_shop(items: u64) -> u64 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { otel.Error, otel.http.Error } {
+    let config = lens.log.settings("shop")?
+    let queue = lens.log.queue()?
+    defer queue.close()
+    provide { std.Log.Null, log.Stderr(.{ min_level: .Error }), tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()) } {
+        lens.log.run<()>(queue, config, { =>
+            provide { otel.http.LogSink(queue, config.min_level) } { checkout(items) }
+        })?
+    }
+    queue.dropped()
+}

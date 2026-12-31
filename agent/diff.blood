@@ -1,0 +1,97 @@
+/// Compares two stretches of time, such as before and after a change.
+namespace lens.agent
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DiffArgs { after_since: str, after_until: Option<str>, before_since: Option<str>, before_until: Option<str>, service: Option<str> }
+
+const SHOWN_CHANGES: u64 = 10
+/// Smaller differences in time are noise: a fifth, and at least a millisecond.
+const LEAST_CHANGE_NS: u64 = 1_000_000
+
+/// The windows to compare. `before` is by default as long as `after` and ends where that starts.
+fn windows(args: DiffArgs, now_ns: u64) -> (lens.store.Window, lens.store.Window) fails { Refused } {
+    let after = window(.Some(args.after_since.clone()), args.after_until, 0, now_ns)?
+    let before_until = if args.before_until is .Some(text) { moment(text, now_ns)? } else { after.since_ns.saturating_sub(1) }
+    let length = std.num.max(std.num.min(after.until_ns, now_ns).saturating_sub(after.since_ns), 1)
+    let before_since = if args.before_since is .Some(text) { moment(text, now_ns)? } else { before_until.saturating_sub(length) }
+    if before_since > before_until { fail Refused { reason: "the start of the time before is after its end" } }
+    (lens.store.Window { since_ns: before_since, until_ns: before_until }, after)
+}
+
+fn same_problem(a: lens.store.Problem, b: lens.store.Problem) -> bool { a.signature == b.signature && a.service == b.service && a.span_name == b.span_name }
+
+/// Appends the problems of `these` that `others` lack.
+fn put_missing(mut out: str, rx: lens.core.Redactor, name: str, these: [lens.store.Problem], others: [lens.store.Problem], service: Option<str>) {
+    out.push(",\"$name\":[")
+    let (shown, more): (u64, u64) = (0, 0)
+    for p in these {
+        if !same_service(service, p.service) || others.any(|o| same_problem(p, o)) { continue }
+        if shown == SHOWN_CHANGES { more += 1; continue }
+        if shown > 0 { out.push(",") }
+        put_problem(mut out, rx, p)
+        shown += 1
+    }
+    out.push("],\"more_$name\":$more")
+}
+
+/// The 95th percentiles of one kind of span before and after.
+@derive(Copy)
+struct Shift { before: u64, after: u64, size: u64 }
+
+fn shifts(before: [lens.store.Timing], after: [lens.store.Timing], service: Option<str>) -> Vec<Shift> {
+    let out: Vec<Shift> = []
+    // Both lists are sorted by service and name.
+    let b: u64 = 0
+    for a in 0..after.len() {
+        let now = after[a]
+        while b < before.len() && (before[b].service < now.service || before[b].service == now.service && before[b].name < now.name) { b += 1 }
+        if b == before.len() { break }
+        let was = before[b]
+        if was.service != now.service || was.name != now.name || !same_service(service, now.service) { continue }
+        let size = if now.p95_ns > was.p95_ns { now.p95_ns - was.p95_ns } else { was.p95_ns - now.p95_ns }
+        if size >= std.num.max(was.p95_ns / 5, LEAST_CHANGE_NS) { out.push(Shift { before: b, after: a, size }) }
+    }
+    out.sort_by() { (x: Shift, y: Shift) -> Ordering => y.size.cmp(x.size) }
+    out
+}
+
+fn put_timing(mut out: str, t: lens.store.Timing) {
+    out.push("{\"count\":${t.count},\"errors\":${t.errors},\"p50_ms\":")
+    put_ms(mut out, t.p50_ns)
+    out.push(",\"p95_ms\":")
+    put_ms(mut out, t.p95_ns)
+    out.push("}")
+}
+
+fn diff_runs(mut r: lens.store.Reader, rx: lens.core.Redactor, a: Asked, args: DiffArgs) -> str needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let (before, after) = windows(args, a.wall_ns)?
+    // Each read gets an equal part of the time that is left.
+    let now = r.problems(after, lens.core.ERROR, a.left() / 4)?
+    let was = r.problems(before, lens.core.ERROR, a.left() / 3)?
+    let times_now = r.span_timings(after, a.left() / 2)?
+    let times_was = r.span_timings(before, a.left())?
+    let out = "{\"before\":{"
+    put_window(mut out, before, a.wall_ns)
+    out.push("},\"after\":{")
+    put_window(mut out, after, a.wall_ns)
+    out.push("}")
+    put_missing(mut out, rx, "new_errors", now.items, was.items, args.service)
+    put_missing(mut out, rx, "resolved_errors", was.items, now.items, args.service)
+    let still: u64 = 0
+    for p in now.items { if same_service(args.service, p.service) && was.items.any(|o| same_problem(p, o)) { still += 1 } }
+    out.push(",\"continuing_errors\":$still,\"latency_changes\":[")
+    let changes = shifts(times_was.items, times_now.items, args.service)
+    for i in 0..std.num.min(changes.len(), SHOWN_CHANGES) {
+        let c = changes[i]
+        let t = times_now.items[c.after]
+        if i > 0 { out.push(",") }
+        out.push("{\"service\":${std.json.encode(t.service)},\"span\":${std.json.encode(t.name)},\"before\":")
+        put_timing(mut out, times_was.items[c.before])
+        out.push(",\"after\":")
+        put_timing(mut out, t)
+        out.push("}")
+    }
+    out.push("],\"more_latency_changes\":${changes.len().saturating_sub(SHOWN_CHANGES)},\"complete\":${now.complete && was.complete && times_now.complete && times_was.complete}}")
+    out
+}

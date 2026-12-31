@@ -16,7 +16,9 @@ fn from_site(server: http.TestServer, target: str, site: str, mode: str) -> u16 
 fn body(r: http.TestRes) -> str { std.text.from_utf8_lossy(r.body) }
 
 test "the page answers this machine and nobody else" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", "http://127.0.0.1:4318") } {
+    let agents = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", .Receiver { address: "http://127.0.0.1:4318" }, agents) } {
         let disk = lens.store.Disk.open("/t.db")?
         defer lens.store.Disk.close(move disk)
         let _ = disk.write([stored(3)])?
@@ -31,14 +33,34 @@ test "the page answers this machine and nobody else" {
         let page = get(server, "/")
         assert page.headers.contains(("Content-Security-Policy", POLICY.clone()))
         assert body(page).contains("/assets/app.js")
-        for name in ["app.css", "base.js", "logs.js", "traces.js", "app.js"] { assert get(server, "/assets/$name").status == 200 }
+        for name in ["app.css", "base.js", "logs.js", "traces.js", "metrics.js", "app.js"] { assert get(server, "/assets/$name").status == 200 }
         assert get(server, "/assets/secrets").status == 404
         assert server.call(http.TestReq.post("/api/v1/logs")).status == 405
     }
 }
 
+test "the API draws metrics" {
+    let agents = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", .Receiver { address: "http://127.0.0.1:4318" }, agents) } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let points: Vec<lens.core.Point> = []
+        for i in 1..=3u64 { points.push(lens.core.Point { time_ns: i * 1_000_000_000, value: i.to_f64() / 2.0, attributes: "{\"a\":1}" }) }
+        let _ = disk.write([lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service: "api" }, metrics: [lens.core.Metric { name: "a.b", unit: "1", kind: .Counter, points }] }] }])?
+        let server = http.TestServer.new()?
+        assert body(get(server, "/api/v1/metrics")) == "{\"from_ms\":1000.0,\"step_ms\":1000.0,\"complete\":true,\"metrics\":[{\"service\":\"api\",\"name\":\"a.b\",\"unit\":\"1\",\"description\":\"\",\"kind\":\"counter\",\"series\":1,\"last\":\"1970-01-01T00:00:03Z\",\"shows\":\"per second\",\"values\":[0.5,0.5,null]}]}"
+        let one = body(get(server, "/api/v1/metric?service=api&name=a.b"))
+        assert one.contains("\"lines\":[{\"attributes\":{\"a\":1},\"total\":1.0,\"mean\":null,\"p95\":null,\"values\":[0.5,0.5,null]}],\"rate\":[]")
+        assert get(server, "/api/v1/metric?service=api&name=a").status == 404
+        assert get(server, "/api/v1/metric?name=a.b").status == 400
+    }
+}
+
 test "the API finds logs and explains mistakes" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", "http://127.0.0.1:4318") } {
+    let agents = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", .Receiver { address: "http://127.0.0.1:4318" }, agents) } {
         let disk = lens.store.Disk.open("/t.db")?
         defer lens.store.Disk.close(move disk)
         let _ = disk.write([stored(5)])?
@@ -63,7 +85,9 @@ test "the API finds logs and explains mistakes" {
 }
 
 test "a missing database is reported, not a crash" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/none.db", "run", "") } {
+    let agents = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/none.db", "run", .Receiver { address: "" }, agents) } {
         assert get(http.TestServer.new()?, "/api/v1/services").status == 503
     }
 }
@@ -105,5 +129,63 @@ test "a page gets every log once, in order, and loses none while it is slow" {
         let _ = disk.write([stored(1)])?
         send_news(mut r, "run", mut page, r.newest_id()?)?
         assert page.after == .Some(7) && http.SseHub.drain_pending().is_empty()
+    }
+}
+
+/// Sends one message as an agent does. `session` is empty for the newest protocol.
+fn tell(server: http.TestServer, session: str, message: str) -> http.TestRes needs { http.Exchange } {
+    let req = http.TestReq.post("/mcp").header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").body_text(message)
+    server.call(if session == "" { req } else { req.header("Mcp-Session-Id", session).header("MCP-Protocol-Version", "2025-11-25") })
+}
+
+fn header(r: http.TestRes, name: str) -> str {
+    for (key, value) in r.headers { if std.text.eq_fold(key, name) { return value.clone() } }
+    ""
+}
+
+test "agents can ask over HTTP, with a session and without" {
+    let agents = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", .Receiver { address: "http://127.0.0.1:4318" }, agents) } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let _ = disk.write([stored(3)])?
+        let server = http.TestServer.new()?
+        let hello = tell(server, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+        assert hello.status == 200 && body(hello).contains("\"name\":\"blood-lens\"") && body(hello).contains("Every tool only reads")
+        let session = header(hello, "Mcp-Session-Id")
+        assert session.len() == 32
+        assert tell(server, session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").status == 202
+        assert body(tell(server, session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).contains("\"diff_runs\"")
+        let logs = tell(server, session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logs\",\"arguments\":{\"query\":\"line\",\"limit\":1}}}")
+        assert logs.status == 200 && body(logs).contains("\"structuredContent\":{\"logs\":[{\"id\":3,")
+        assert body(tell(server, session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"telemetry://guide\"}}")).contains("Steps that work well")
+        assert body(tell(server, session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"file:///etc/passwd\"}}")).contains("\"error\"")
+        assert tell(server, "0123456789abcdef0123456789abcdef", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}").status == 404
+        // The newest protocol has no sessions: each message says who sends it.
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let modern = server.call(http.TestReq.post("/mcp").header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").header("MCP-Protocol-Version", "2026-07-28").header("Mcp-Method", "tools/call").header("Mcp-Name", "tail_errors").body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tail_errors\",\"arguments\":{},$meta}}"))
+        assert modern.status == 200 && body(modern).contains("\"resultType\":\"complete\"") && body(modern).contains("\"problems\":")
+        assert get(server, "/mcp").status == 405
+        assert body(get(server, "/llms.txt")).starts_with("# blood-lens")
+        // A website must not be able to ask in the name of its visitor.
+        assert server.call(http.TestReq.post("/mcp").host("evil.example").body_text("{}")).status == 403
+        assert server.call(http.TestReq.post("/mcp").header("Origin", "https://evil.example").header("Content-Type", "application/json").body_text("{}")).status == 403
+        assert server.call(http.TestReq.post("/mcp").header("Sec-Fetch-Site", "cross-site").header("Sec-Fetch-Mode", "cors").body_text("{}")).status == 403
+    }
+}
+
+test "a session can be saved from the page, and a saved one says so" {
+    let agents = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", .Saved { name: "crash \"1\".sqlite" }, agents) } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let _ = disk.write([stored(3)])?
+        let server = http.TestServer.new()?
+        let file = get(server, "/api/v1/snapshot")
+        assert file.status == 200 && body(file).starts_with("SQLite format 3")
+        assert from_site(server, "/api/v1/snapshot", "cross-site", "no-cors") == 403
+        assert body(get(server, "/api/v1/info")) == "{\"version\":\"0.1.0\",\"saved\":\"crash \\\"1\\\".sqlite\"}"
     }
 }

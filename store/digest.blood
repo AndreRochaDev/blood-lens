@@ -1,0 +1,226 @@
+/// Summaries of a stretch of time: what each service did, what went wrong and how long spans took.
+/// They read the newest records first and stop when time runs out, so an agent that asks about
+/// everything cannot hold up anything else.
+namespace lens.store
+
+/// A stretch of time. Both ends belong to it.
+@derive(Copy, Eq, Show)
+pub struct Window { pub since_ns: u64 = 0, pub until_ns: u64 = std.u64.MAX }
+
+/// Records that one query reads. The clock is looked at in between.
+const CHUNK: u64 = 50_000
+/// Trace IDs that are kept as examples of one problem.
+const EXAMPLES: u64 = 3
+
+/// Repeats of one problem in one service: a log that is WARN or worse, or a span that failed.
+@derive(Eq, Show)
+pub struct Problem {
+    pub service: str
+    /// The name of the failed span. Empty for a log.
+    pub span_name: str
+    /// Equal for messages that differ only in numbers, IDs and quoted text.
+    pub signature: u64
+    pub severity: u8
+    /// The newest message, in full.
+    pub message: str
+    pub count: u64
+    pub first_ns: u64
+    pub last_ns: u64
+    /// Traces to look at, the newest first.
+    pub traces: Vec<lens.core.TraceId>
+}
+
+/// Problems by last occurrence, the newest first.
+@derive(Eq, Show)
+pub struct Problems {
+    pub items: Vec<Problem>
+    /// False when time ran out. The oldest problems may then be missing.
+    pub complete: bool
+}
+
+/// How many spans of one kind there were and how long they took.
+@derive(Eq, Show)
+pub struct Timing {
+    pub service: str
+    /// Empty when this stands for every request to the service.
+    pub name: str
+    pub count: u64
+    pub errors: u64
+    pub p50_ns: u64
+    pub p95_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct Timings { pub items: Vec<Timing>, pub complete: bool }
+
+/// A log group while it is collected. `examples` are log IDs.
+struct Pile { problem: Problem, newest: u64, examples: Vec<u64> }
+
+fn problem_key(service: str, name: str, signature: u64) -> str { "$signature/${service.len()}/$service/$name" }
+
+fn pile_logs(mut db: bsqlite.Database, services: Services, w: Window, min_severity: u8, until: u64, mut piles: Vec<Pile>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let places: Map<str, u64> = Map.new()
+    let oldest = oldest_log(mut db)?
+    let end = first_int(db.query("SELECT max(id) FROM logs")?).to_u64() + 1
+    while oldest > 0 && end > oldest {
+        let from = std.num.max(end.saturating_sub(CHUNK), oldest)
+        let rows = db.query_params("SELECT resource_id, signature, count(*), min(time_ns), max(time_ns), max(severity), max(id), min(id) FROM logs WHERE id >= $from AND id < $end AND severity >= ?1 AND time_ns >= ?2 AND time_ns <= ?3 GROUP BY resource_id, signature", [bsqlite.OwnedVal.Int(min_severity.to_i64()), ns(w.since_ns), ns(w.until_ns)])?
+        for i in 0..rows.len() {
+            let service = services.name(count_at(rows, i, 0))
+            let signature = int_at(rows, i, 1).to_u64()
+            let key = problem_key(service, "", signature)
+            let at = places.get_cloned(key) ?? piles.len()
+            if at == piles.len() {
+                let _ = places.put(key, at)
+                piles.push(Pile { problem: Problem { service, span_name: "", signature, severity: 0, message: "", count: 0, first_ns: std.u64.MAX, last_ns: 0, traces: [] }, newest: 0, examples: [] })
+            }
+            piles[at].problem.count += count_at(rows, i, 2)
+            piles[at].problem.first_ns = std.num.min(piles[at].problem.first_ns, count_at(rows, i, 3))
+            piles[at].problem.last_ns = std.num.max(piles[at].problem.last_ns, count_at(rows, i, 4))
+            piles[at].problem.severity = std.num.max(piles[at].problem.severity, count_at(rows, i, 5).to_u8())
+            piles[at].newest = std.num.max(piles[at].newest, count_at(rows, i, 6))
+            for column in [6u64, 7] { if piles[at].examples.len() < EXAMPLES * 2 { piles[at].examples.push(count_at(rows, i, column)) } }
+        }
+        end = from
+        if end > oldest && std.sys.Clock.now() >= until { return false }
+    }
+    true
+}
+
+fn add_example(mut traces: Vec<lens.core.TraceId>, id: lens.core.TraceId) {
+    if id.is_none() || traces.len() >= EXAMPLES { return }
+    for t in traces { if t == id { return } }
+    traces.push(id)
+}
+
+/// What a failed span says about its error: its status message, or else that of its exception.
+pub fn failure_of(status_message: str, events: str) -> str {
+    if status_message != "" { return status_message.clone() }
+    let c = std.json.Cursor.new(events)
+    try {
+        while c.next_elem()? is .Some(event) {
+            let e = event
+            if e.get_field("attributes")? is .Some(attributes) {
+                let a = attributes
+                if a.get_field("exception.message")? is .Some(m) { if m.kind()? == .Str { return m.as_str()? } }
+            }
+        }
+        ""
+    } catch { std.json.Bad { .. } => "(its events cannot be read)" }
+}
+
+/// Calls `take` with the spans that started in `w`, a chunk at a time and the newest chunk first.
+/// `columns` follow the row ID, which is column 0. Returns whether it got to the end before `until`.
+fn each_chunk(mut db: bsqlite.Database, columns: str, also: str, w: Window, until: u64, take: bsqlite.RowSet -> ()) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let ends = db.query("SELECT min(rowid), max(rowid) FROM spans")?
+    let oldest = count_at(ends, 0, 0)
+    let end = count_at(ends, 0, 1) + 1
+    while oldest > 0 && end > oldest {
+        let from = std.num.max(end.saturating_sub(CHUNK), oldest)
+        let size = CHUNK
+        let first = from
+        // Rows with a lot of text come in smaller pages.
+        loop {
+            let rows = read_page(mut db, "SELECT rowid, $columns FROM spans WHERE rowid >= $first AND rowid < $end AND start_ns >= ?1 AND start_ns <= ?2$also ORDER BY rowid", [ns(w.since_ns), ns(w.until_ns)], mut size)?
+            take(rows)
+            if rows.len() < size { break }
+            first = count_at(rows, rows.len() - 1, 0) + 1
+        }
+        end = from
+        if end > oldest && std.sys.Clock.now() >= until { return false }
+    }
+    true
+}
+
+fn failed_spans(mut db: bsqlite.Database, services: Services, w: Window, until: u64, mut out: Vec<Problem>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let places: Map<str, u64> = Map.new()
+    let complete = each_chunk(mut db, "resource_id, name, status_message, events, trace_id, start_ns", " AND status = 2", w, until, { rows =>
+        for n in 0..rows.len() {
+            // The newest first, so that the examples are the newest.
+            let i = rows.len() - 1 - n
+            let service = services.name(count_at(rows, i, 1))
+            let name = text_at(rows, i, 2)
+            let message = failure_of(text_at(rows, i, 3), text_at(rows, i, 4))
+            let signature = lens.core.signature(message)
+            let key = problem_key(service, name, signature)
+            let at = places.get_cloned(key) ?? out.len()
+            let start = count_at(rows, i, 6)
+            if at == out.len() {
+                let _ = places.put(key, at)
+                out.push(Problem { service, span_name: name, signature, severity: lens.core.ERROR, message, count: 0, first_ns: start, last_ns: start, traces: [] })
+            }
+            out[at].count += 1
+            out[at].first_ns = std.num.min(out[at].first_ns, start)
+            out[at].last_ns = std.num.max(out[at].last_ns, start)
+            add_example(mut out[at].traces, trace_at(rows, i, 5))
+        }
+    })?
+    complete
+}
+
+fn list_problems(mut db: bsqlite.Database, w: Window, min_severity: u8, until: u64) -> Problems needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let services = Services.load(mut db)?
+    let piles: Vec<Pile> = []
+    let complete = pile_logs(mut db, services, w, min_severity, until, mut piles)?
+    let items: Vec<Problem> = []
+    for pile in piles {
+        let p = pile.problem.clone()
+        let newest = db.query_params("SELECT body FROM logs WHERE id = ?1", [ns(pile.newest)])?
+        p.message = text_at(newest, 0, 0)
+        for id in pile.examples { add_example(mut p.traces, trace_at(db.query_params("SELECT trace_id FROM logs WHERE id = ?1", [ns(id)])?, 0, 0)) }
+        items.push(move p)
+    }
+    if min_severity <= lens.core.ERROR { complete = failed_spans(mut db, services, w, until, mut items)? && complete }
+    items.sort_by() { (a: Problem, b: Problem) -> Ordering => b.last_ns.cmp(a.last_ns) }
+    Problems { items, complete }
+}
+
+/// What went wrong in `w`. `min_severity` is WARN or higher, since only those logs have a signature.
+pub fn Reader.problems(mut r: Reader, w: Window, min_severity: u8, max_ns: u64) -> Problems needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    list_problems(mut r.db, w, std.num.max(min_severity, lens.core.WARN), std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}
+
+/// The value that `percent` percent of the sorted `values` do not exceed.
+fn percentile(values: [u64], percent: u64) -> u64 {
+    if values.is_empty() { return 0 }
+    values[((values.len() * percent + 99) / 100).saturating_sub(1)]
+}
+
+struct Durations { service: str, name: str, errors: u64, all: Vec<u64> }
+
+/// Spans of other services and jobs start at the kinds server (2) and consumer (5) or have no parent.
+fn collect_timings(mut db: bsqlite.Database, w: Window, by_name: bool, until: u64) -> Timings needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let services = Services.load(mut db)?
+    let places: Map<str, u64> = Map.new()
+    let sets: Vec<Durations> = []
+    let also = if by_name { "" } else { " AND (parent_id IS NULL OR kind = 2 OR kind = 5)" }
+    let complete = each_chunk(mut db, "resource_id, name, start_ns, end_ns, status", also, w, until, { rows =>
+        for i in 0..rows.len() {
+            let service = services.name(count_at(rows, i, 1))
+            let name = if by_name { text_at(rows, i, 2) } else { "" }
+            let key = problem_key(service, name, 0)
+            let at = places.get_cloned(key) ?? sets.len()
+            if at == sets.len() { let _ = places.put(key, at); sets.push(Durations { service, name, errors: 0, all: [] }) }
+            sets[at].all.push(count_at(rows, i, 4).saturating_sub(count_at(rows, i, 3)))
+            if int_at(rows, i, 5) == 2 { sets[at].errors += 1 }
+        }
+    })?
+    let items: Vec<Timing> = []
+    for set in sets {
+        let all = set.all.clone()
+        all.sort()
+        items.push(Timing { service: set.service.clone(), name: set.name.clone(), count: all.len(), errors: set.errors, p50_ns: percentile(all, 50), p95_ns: percentile(all, 95) })
+    }
+    items.sort_by() { (a: Timing, b: Timing) -> Ordering => match a.service.cmp(b.service) { .Equal => a.name.cmp(b.name), other => other } }
+    Timings { items, complete }
+}
+
+/// How long the requests to each service took in `w`.
+pub fn Reader.request_timings(mut r: Reader, w: Window, max_ns: u64) -> Timings needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    collect_timings(mut r.db, w, false, std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}
+
+/// How long the spans of each name took in `w`.
+pub fn Reader.span_timings(mut r: Reader, w: Window, max_ns: u64) -> Timings needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    collect_timings(mut r.db, w, true, std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}

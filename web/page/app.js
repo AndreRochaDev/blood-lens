@@ -1,7 +1,7 @@
 // Puts the page together: panes, services, details, the live stream and the address.
 "use strict";
 
-const KINDS = { logs: LogPane, traces: TracesPane, trace: TracePane };
+const KINDS = { logs: LogPane, traces: TracesPane, trace: TracePane, metrics: MetricsPane, metric: MetricPane };
 const MAX_PANES = 4;
 let panes = [], active = null, services = [], info = { receiver: "http://127.0.0.1:4318" };
 
@@ -10,11 +10,11 @@ let panes = [], active = null, services = [], info = { receiver: "http://127.0.0
 function kindButtons(pane) {
   const to = (kind, name) => button(name, () => {
     if (pane.kind === kind) return;
-    // What both understand goes along.
+    // What all lists understand goes along.
     const service = serviceIn(pane.query);
     openPane(pane, kind, service ? "service:" + quote(service) : "", false);
   }, { "aria-pressed": pane.kind === kind });
-  return el("span", { className: "group" }, to("logs", "Logs"), to("traces", "Traces"));
+  return el("span", { className: "group" }, to("logs", "Logs"), to("traces", "Traces"), to("metrics", "Metrics"));
 }
 
 const closePane = pane => button("×", () => {
@@ -88,7 +88,7 @@ const closeButton = () => button("Close", () => choose(null), { title: "Escape" 
 /** Opens the details of a log, or closes them. An open log stays put while new ones arrive. */
 async function choose(pane, row, close = true) {
   detailsOf = pane ? row.id : 0;
-  for (const p of panes) { p.chosen = p === pane ? row.id : p.kind === "traces" ? p.chosen : 0; p.chosenSpan = null; p.list.draw(); }
+  for (const p of panes) { p.chosen = p === pane ? row.id : /^(traces|metrics)$/.test(p.kind) ? p.chosen : 0; p.chosenSpan = null; p.list.draw(); }
   if (!pane) {
     if (close) $("details").hidden = true;
     for (const p of panes) if (p.kind === "logs") p.scrolled();
@@ -196,6 +196,9 @@ setInterval(() => {
   if (moved && !document.hidden) drawServices();
 }, 2000);
 
+// Metrics arrive now and then, and a chart of the last minutes moves on without them too.
+setInterval(() => { if (!document.hidden && !range?.to) for (const p of panes) p.tick?.(); }, 5000);
+
 // --- The live stream ---
 
 let stream = null, state = "lost";
@@ -228,6 +231,11 @@ function connect() {
 }
 
 function drawStatus() {
+  if (info.saved && state === "live") {
+    $("status").textContent = "Saved: " + clean(info.saved);
+    $("status").className = "";
+    return;
+  }
   const paused = panes.some(p => p.kind === "logs" && !p.follow);
   const e = $("status");
   const text = state === "live" ? (paused ? "Paused" : "Live") : state === "parked" ? "Too many tabs are open. Follow here instead" : state === "stuck" ? "New logs cannot be read" : "Not connected. Is blood-lens running?";
@@ -268,10 +276,32 @@ async function start() {
 
 async function open() {
   try { const [a, b] = await Promise.all([ask("info"), ask("services")]); info = a.data; takeServices(b.data); } catch {}
+  if (info.saved) {
+    $("save").hidden = true;
+    // Nothing in a file is from the last minutes.
+    for (const o of [...$("time").options]) if (Number(o.value) > 0) o.remove();
+    document.title = clean(info.saved) + " · blood-lens";
+  }
   readAddress();
   start();
 }
 
+$("save").addEventListener("click", async () => {
+  const e = $("save");
+  e.disabled = true;
+  e.textContent = "Saving…";
+  try {
+    const answer = await fetch("/api/v1/snapshot");
+    if (!answer.ok) throw new Error((await answer.json()).error);
+    const now = new Date(), link = el("a", { href: URL.createObjectURL(await answer.blob()), download: `blood-lens-${day(now)}-${clock(now).slice(0, 8).replaceAll(":", "")}.sqlite` });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  } catch (error) {
+    showDetails([el("header", {}, el("span", { textContent: "This session cannot be saved: " + error.message }), closeButton())]);
+  }
+  e.disabled = false;
+  e.textContent = "Save";
+});
 $("theme").addEventListener("click", () => {
   const root = document.documentElement;
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
@@ -279,7 +309,7 @@ $("theme").addEventListener("click", () => {
   try { localStorage.setItem("theme", root.dataset.theme); } catch {}
 });
 $("time").addEventListener("change", () => setRange($("time").value ? { minutes: Number($("time").value) } : null));
-$("split").addEventListener("click", () => openPane(active, active.kind === "trace" ? "logs" : active.kind, "", true));
+$("split").addEventListener("click", () => openPane(active, { trace: "logs", metric: "metrics" }[active.kind] || active.kind, "", true));
 $("sync").addEventListener("click", () => { $("sync").setAttribute("aria-pressed", $("sync").getAttribute("aria-pressed") !== "true"); });
 $("find-service").addEventListener("input", drawServices);
 $("status").addEventListener("click", () => { if (state !== "live") start(); else if (active.kind === "logs") active.goLive(); });

@@ -1,0 +1,98 @@
+namespace lens.store.metrics_tests
+
+const S: u64 = 1_000_000_000
+
+fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { (x - b).abs() <= b.abs() * 1e-6 + 1e-9 } else { false } }
+
+fn metric(name: str, kind: lens.core.MetricKind, move points: Vec<lens.core.Point>) -> lens.core.Metric { lens.core.Metric { name: name.clone(), unit: "s", kind, points } }
+
+fn at(second: u64, attributes: str, value: f64) -> lens.core.Point { lens.core.Point { time_ns: second * S, attributes: attributes.clone(), value } }
+
+fn batch(service: str, move metrics: Vec<lens.core.Metric>) -> lens.core.Batch {
+    lens.core.Batch { groups: [lens.core.Group { resource: lens.core.Resource { service: service.clone() }, metrics }] }
+}
+
+const EXAMPLE: str = "[{\"trace_id\":\"00000000000000010000000000000002\",\"span_id\":\"0000000000000003\",\"time_ns\":\"95000000000\",\"value\":0.3}]"
+
+fn took(second: u64, fast: u64, slow: u64) -> lens.core.Point {
+    lens.core.Point { time_ns: second * S, count: fast + slow, value: fast.to_f64() * 0.05 + slow.to_f64() * 0.3, buckets: lens.core.Buckets.checked([0.1, 0.2, 0.4], [fast, 0, slow, 0]), exemplars: EXAMPLE.clone() }
+}
+
+test "metrics are found, drawn and explained" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/m.sqlite")?
+        defer lens.store.Disk.close(move disk)
+        let get = "{\"method\":\"GET\"}"
+        let post = "{\"method\":\"POST\"}"
+        let _ = disk.write([batch("api", [
+            metric("requests", .Counter, [at(100, get, 0.0), at(110, get, 50.0), at(100, post, 0.0), at(110, post, 10.0)])
+            metric("open", .Total, [at(100, "{}", 3.0)])
+            metric("took", .Histogram, [took(90, 0, 0), took(100, 90, 10)])
+        ])])?
+        // The same points again, as after a lost reply, and then a new one.
+        let _ = disk.write([batch("api", [metric("requests", .Counter, [at(110, get, 50.0), at(120, get, 70.0)])]), batch("web", [metric("Open files", .Gauge, [at(100, "{\"a\":1}", 4.0), at(100, "{\"a\":2}", 8.0)])])])?
+        let r = lens.store.Reader.open("/m.sqlite")?
+        defer lens.store.Reader.close(move r)
+        let all = r.metrics(lens.store.MetricQuery {}, std.u64.MAX)?
+        let names: Vec<str> = []
+        for m in all.rows { names.push("${m.service} ${m.name} ${m.series} ${m.shows}") }
+        assert all.complete && names == ["api open 1 ", "api requests 2 per second", "api took 1 95th percentile", "web Open files 2 "]
+        // From the first point to the last, a second per step.
+        assert all.frame == lens.core.Frame { from_ns: 90 * S, step_ns: S, steps: 31 }
+        let requests = all.rows[1].values
+        assert requests[9] == .None && near(requests[10], 6.0) && near(requests[19], 6.0) && near(requests[20], 2.0) && near(requests[29], 2.0) && requests[30] == .None
+        assert near(all.rows[3].values[10], 6.0) && near(all.rows[2].values[3], 0.3)
+        assert r.metrics(lens.store.MetricQuery { name: "OPEN", service: .Some("web") }, std.u64.MAX)?.rows.len() == 1
+        assert r.metrics(lens.store.MetricQuery { service: .Some("none") }, std.u64.MAX)?.rows.is_empty()
+        assert r.metrics(lens.store.MetricQuery { since_ns: 119 * S, until_ns: 125 * S }, std.u64.MAX)?.rows.len() == 1
+
+        let d = r.metric(lens.store.MetricQuery { service: .Some("api"), name: "requests" }, std.u64.MAX)? ?? { assert false; return }
+        assert d.about.series == 2 && d.lines[0].attributes == get && near(.Some(d.lines[0].overall.total), 70.0) && near(.Some(d.lines[1].overall.total), 10.0)
+        let d = r.metric(lens.store.MetricQuery { service: .Some("api"), name: "took", since_ns: 90 * S, until_ns: 100 * S }, std.u64.MAX)? ?? { assert false; return }
+        assert near(d.rate[0], 10.0) && near(d.p50[0], 0.1 * 50.0 / 90.0) && near(d.p95[0], 0.3) && near(d.lines[0].overall.mean, 0.075)
+        assert d.examples.len() == 1 && d.examples[0].time_ns == 95 * S && d.examples[0].span == lens.core.SpanId { value: 3 }
+        assert r.metric(lens.store.MetricQuery { service: .Some("api"), name: "tool" }, std.u64.MAX)? is .None
+        let services = r.services()?
+        assert services.len() == 2 && services[0].last_ns == 120 * S
+    }
+}
+
+test "a sweep deletes the oldest points and the series that have ended" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/m.sqlite")?
+        defer lens.store.Disk.close(move disk)
+        let empty = disk.used_bytes()?
+        let _ = disk.write([batch("api", [metric("ended", .Gauge, [at(1, "{}", 1.0)])])])?
+        for i in 1..=200u64 {
+            let points: Vec<lens.core.Point> = []
+            for k in 0..20u64 { points.push(at(i, "{\"k\":$k,\"text\":\"${std.text.repeat("x", 50)}\"}", i.to_f64())) }
+            let _ = disk.write([batch("api", [metric("lasting", .Gauge, move points)])])?
+        }
+        let full = disk.used_bytes()?
+        assert !disk.sweep(full)?
+        while disk.sweep(empty + (full - empty) / 2)? {}
+        assert disk.used_bytes()? <= empty + (full - empty) / 2
+        // A series that goes on keeps its place after the sweep.
+        let _ = disk.write([batch("api", [metric("lasting", .Gauge, [at(201, "{\"k\":0,\"text\":\"${std.text.repeat("x", 50)}\"}", 7.0)])])])?
+        let r = lens.store.Reader.open("/m.sqlite")?
+        defer lens.store.Reader.close(move r)
+        let left = r.metrics(lens.store.MetricQuery {}, std.u64.MAX)?
+        assert left.rows.len() == 1 && left.rows[0].name == "lasting" && left.rows[0].series == 20
+        while disk.sweep(1)? {}
+        let none = lens.store.Reader.open("/m.sqlite")?
+        defer lens.store.Reader.close(move none)
+        assert none.metrics(lens.store.MetricQuery {}, std.u64.MAX)?.rows.is_empty()
+    }
+}
+
+test "without time the names are still listed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = lens.store.Disk.open("/m.sqlite")?
+        defer lens.store.Disk.close(move disk)
+        let _ = disk.write([batch("api", [metric("a", .Gauge, [at(1, "{}", 1.0)])])])?
+        let r = lens.store.Reader.open("/m.sqlite")?
+        defer lens.store.Reader.close(move r)
+        let all = r.metrics(lens.store.MetricQuery {}, 0)?
+        assert !all.complete && all.rows.len() == 1 && all.rows[0].values.all(|v| v == .None)
+    }
+}

@@ -1,0 +1,43 @@
+/// Sessions that are kept in a file: saving one, and looking at it again.
+namespace lens.cli
+
+/// Copies the running session, or that in `--db`, to a new file that only this user can read.
+fn save(a: SaveArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    if std.sys.Fs.exists(a.file) ?? false { fail Stop { message: "${a.file} exists already" } }
+    let r = open_reader(a.from)?
+    let copied = try r.snapshot()
+    lens.store.Reader.close(move r)
+    let bytes = match move copied { .Ok(b) => move b, .Err(e) => fail Stop { message: "cannot save this session: ${e.reason}" } }
+    write_private(a.file, bytes) catch { e => fail Stop { message: "cannot write ${a.file}: ${std.text.show(e.kind)}" } }
+    std.sys.Stdio.eprintln("blood-lens: saved ${(bytes.len() + 999_999) / 1_000_000} MB. Look at it with `blood-lens open ${a.file}`")
+}
+
+/// Either the complete file appears, or none.
+fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    match try file.write_all(bytes) {
+        .Ok(_) => std.sys.AtomicFile.commit(move file)?
+        .Err(e) => { std.sys.AtomicFile.abort(move file); fail e }
+    }
+}
+
+/// Serves the page for a file until Ctrl-C. Nothing is received, and the file stays as it is.
+fn open_saved(a: OpenArgs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+} fails { Stop } {
+    lens.store.Reader.close(open_reader(Where { db: .Some(a.file.clone()), port: 0 })?)
+    let listener = listen(a.ui_port, "--ui-port")?
+    defer std.sys.Net.close(move listener) ?? ()
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail Stop { message: "cannot watch for Ctrl-C" } }
+    defer signals.close() ?? ()
+    let link = lens.web.Link.new()
+    let name = std.path.file_name(a.file) ?? a.file.clone()
+    std.sys.Stdio.eprintln("blood-lens: see $name at http://127.0.0.1:${a.ui_port}. Stop with Ctrl-C")
+    scope {
+        let page = fork { provide { lens.ingest.Live.None } { serve_page(listener, a.file, .Saved { name: name.clone() }, link) } }
+        defer { link.stop.store(true, .Release); std.tasks.Task.join_ok(move page) }
+        while !std.tasks.Task.is_finished(page) {
+            if (std.sys.Signals.wait(signals, .Some(50_000_000)) ?? .None) is .Some(_) { break }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+namespace lens.log
+
+/// What reached the collector, read back with the decoder that BloodLens itself uses.
+struct Arrived { logs: Vec<lens.core.Log> = [], spans: Vec<lens.core.Span> = [] }
+
+fn arrived(rx: lens.core.Redactor) -> Arrived needs { http.ClientStubCtrl } fails { lens.core.BadPayload } {
+    let all = Arrived {}
+    let at = lens.core.Decoding { received_ns: 1 }
+    for request in http.ClientStubCtrl.requests() {
+        let wire: Vec<u8> = match request.body { .Bytes { data } => data.clone(), _ => [] }
+        let batch = if request.url.ends_with("/v1/logs") { lens.core.decode_logs(rx, wire, at)? } else { lens.core.decode_traces(rx, wire, at)? }
+        for group in move batch.groups {
+            for l in move group.logs { all.logs.push(move l) }
+            for s in move group.spans { all.spans.push(move s) }
+        }
+    }
+    all
+}
+
+fn collector(status: u16) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(.Ok { status })
+}
+
+/// How many events the warnings say were lost.
+fn admitted(logs: [lens.core.Log]) -> u64 {
+    let n: u64 = 0
+    for l in logs {
+        if !l.body.contains(" are missing here") { continue }
+        let words = l.body.split(" ")
+        n += std.text.parse_u64(words[0]) ?? 0
+    }
+    n
+}
+
+test "logs and spans arrive together, and still reach the program's other logger" {
+    let queue = queue()?
+    defer queue.close()
+    let other = log.Ring.Buffer.new(16)
+    defer other.close()
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(collector(200)) } {
+        let config = settings("shop")?
+        let answer = run<u64>(queue, config, { =>
+            provide { log.Ring(other), otel.http.LogSink(queue, config.min_level) } {
+                let span = std.Log.span("checkout", [.Str("cart", "42")])
+                std.Log.debug("priced", [.Uint("items", 3)])
+                span.end()
+            }
+            42
+        })?
+        assert answer == 42
+        let got = arrived(lens.core.Redactor.new([])?)?
+        assert got.logs.len() == 1
+        assert got.logs[0].body == "priced"
+        assert got.spans.len() == 1
+        assert got.spans[0].name == "checkout"
+        assert got.logs[0].span == got.spans[0].span
+        assert other.len() > 0
+    }
+}
+
+test "every event either arrives or is reported as missing" (seed: u64, mut t: std.Tape) {
+    let events = t.pick(600)
+    let room = 1 + t.pick(63)
+    let queue = otel.http.Queue.new(room)?
+    defer queue.close()
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(collector(200)) } {
+        let config = settings("shop")?
+        run<()>(queue, config, { =>
+            provide { otel.http.LogSink(queue, .Debug) } { for i in 0..events { std.Log.debug("tick", [.Uint("i", i)]) } }
+        })?
+        let got = arrived(lens.core.Redactor.new([])?)?
+        let ticks: u64 = 0
+        for l in got.logs { if l.body == "tick" { ticks += 1 } }
+        assert ticks + admitted(got.logs) == events
+        assert admitted(got.logs) == queue.dropped()
+    }
+}
+
+test "a dashboard that refuses everything changes nothing for the program" {
+    let queue = otel.http.Queue.new(8)?
+    defer queue.close()
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let config = settings("shop")?
+        let answer = run<u64>(queue, config, { =>
+            provide { otel.http.LogSink(queue, .Debug) } { for _ in 0..100u64 { std.Log.info("tick") } }
+            7
+        })?
+        assert answer == 7
+        assert queue.failed() > 0
+    }
+}

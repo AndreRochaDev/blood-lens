@@ -32,6 +32,10 @@ check "secrets are hidden in attributes" lacks "$out/logs" sk-secret-value
 check "a trace shows its spans" has "$out/trace" "charge card"
 check "a trace shows its logs" has "$out/trace" "card declined"
 check "the trace list names the root span" has "$out/traces" "POST /checkout"
+"$lens" metrics >"$out/metrics"
+check "metrics from the SDK are listed" bash -c "[ \$(grep -cE 'orders|checkout.duration|cart.size|queue.length' $out/metrics) = 4 ] && grep -qE 'checkout.duration +2[0-9]+\.[0-9]ms' $out/metrics"
+curl -s "http://127.0.0.1:4319/api/v1/metric?service=checkout&name=checkout.duration" >"$out/metric"
+check "and a measurement leads to its trace" has "$out/metric" "$trace"
 check "services are listed" has "$out/services" checkout
 check "errors are listed" has "$out/errors" "2×"
 check "JSON output is valid and filtered" python3 -c "import json,sys; rows=[json.loads(l) for l in open('$out/json')]; assert [r['trace_id'] for r in rows]==['$trace', '$other'] and rows[0]['attributes']['http.status_code']==402, rows"
@@ -48,10 +52,40 @@ check "a busy port for the page is explained" has "$out/second" "--ui-port"
 "$lens" --port 4418 --grpc-port 4317 </dev/null >/dev/null 2>"$out/second"
 check "and so is a busy port for gRPC" has "$out/second" "--grpc-port"
 check "OTLP/HTTP on the gRPC port is pointed to the right one" bash -c "curl -s -XPOST http://127.0.0.1:4317/v1/logs -d '{}' | grep -q http://127.0.0.1:4318"
+check "AI agents get answers over MCP" python3 dev/mcp_check.py "$lens" http://127.0.0.1:4319 4318 "$trace"
+blood build --release shop.main -o "$out/shop" >"$out/build.log" 2>&1
+check "a Blood program that logs through lens.log runs" "$out/shop" 2000
+sleep 0.5; "$lens" logs -n 5000 service=shop >"$out/logs"; "$lens" traces >"$out/traces"
+check "and everything it logged arrives, without secrets" bash -c "[ \$(wc -l <$out/logs) = 2001 ] && ! grep -q hunter2 $out/logs"
+check "with a span started in another task under its parent" bash -c "\"$lens\" trace \$(grep shop $out/traces | head -1 | cut -d' ' -f1) | grep -q 'charge card'"
+"$out/shop" 200000 2>/dev/null & flood=$!
+"$lens" save "$out/saved.sqlite" 2>"$out/save.err"
+check "a session is saved while logs pour in" has "$out/save.err" "blood-lens open $out/saved.sqlite"
+wait $flood
+check "to a file that is whole and private" is "$(stat -c %a "$out/saved.sqlite") $(sqlite3 "$out/saved.sqlite" 'PRAGMA integrity_check')" "600 ok"
+"$lens" trace "$trace" --db "$out/saved.sqlite" >"$out/trace"
+check "and has everything up to then" has "$out/trace" "charge card"
+for _ in 1 2 3; do "$out/shop" 60000 2>/dev/null; done; sleep 1
+check "the page can save a large session too" bash -c "curl -sf http://127.0.0.1:4319/api/v1/snapshot -o $out/large.sqlite && [ \$(stat -c %s $out/large.sqlite) -gt 17000000 ] && sqlite3 $out/large.sqlite 'PRAGMA integrity_check' | grep -qx ok"
+"$lens" save "$out/saved.sqlite" 2>"$out/save.err"
+check "a file that exists is not overwritten" has "$out/save.err" "exists already"
+"$lens" export "$trace" >"$out/bundle"
+check "a trace can be exported as OTLP/JSON, without secrets" bash -c "[ \$(wc -l <$out/bundle) = 2 ] && grep -q 'charge card' $out/bundle && ! grep -qE 'hunter2|sk-secret-value' $out/bundle"
 kill -INT $pid; wait $pid; rc=$?; pid=
 check "Ctrl-C ends it with code 0" is $rc 0
 check "the temporary database is gone" is "$(ls "$(dirname "$live")")" ""
 "$lens" logs >"$out/last" 2>"$out/none"; check "searching without a server says so" has "$out/none" "not running on port 4318"
+
+began=$(date +%s%N); "$out/shop" 2000 2>/dev/null; took=$(( ($(date +%s%N) - began) / 1000000 ))
+check "a Blood program hardly waits when nothing listens ($took ms)" test "$took" -lt 600
+
+before=$(sha256sum "$out/saved.sqlite")
+"$lens" open "$out/saved.sqlite" 2>"$out/open.err" & pid=$!
+for _ in $(seq 100); do curl -sf http://127.0.0.1:4319/ >/dev/null && break; sleep 0.05; done
+check "a saved session opens in the browser again" bash -c "curl -s 'http://127.0.0.1:4319/api/v1/traces/$trace' | grep -q 'charge card' && curl -s http://127.0.0.1:4319/api/v1/info | grep -q saved.sqlite"
+check "without receiving anything" is "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4318/health)" 000
+kill -INT $pid; wait $pid; rc=$?; pid=
+check "until Ctrl-C, and stays as it was" is "$rc $(sha256sum "$out/saved.sqlite") $(ls "$out" | grep -c saved.sqlite)" "0 $before 1"
 
 # --- A pipe ---
 ( for i in $(seq 1 2000); do echo "{\"level\":\"info\",\"msg\":\"line $i\",\"n\":$i}"; done; echo "plain ERROR token=abc123secret"; printf '\033]0;evil\007done'; sleep 1.5 ) | "$lens" --service piped --db "$out/keep.sqlite" >"$out/echo" 2>"$out/pipe.err" & pid=$!

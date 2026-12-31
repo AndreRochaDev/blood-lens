@@ -1,14 +1,15 @@
 /// Stored telemetry as JSON, for the command line, the page and MCP.
 namespace lens.store
 
-fn put_time(mut out: str, ns: u64) {
+/// Appends a time as a JSON string.
+pub fn put_time(mut out: str, ns: u64) {
     out.push("\"")
     out.push(std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ns, 9_223_372_036_854_775_807).to_i64() }))
     out.push("\"")
 }
 
 /// The longest prefix of `text` that fits in `max` bytes without splitting a character.
-fn prefix(text: str, max: u64) -> view str from { text } {
+pub fn prefix(text: str, max: u64) -> view str from { text } {
     if text.len() <= max { return text }
     let end = max
     while !text.is_char_boundary(end) { end -= 1 }
@@ -89,6 +90,75 @@ pub fn Trace.put_json(t: Trace, mut out: str) {
     for i in 0..t.logs.len() {
         if i > 0 { out.push(",") }
         t.logs[i].put_json(mut out, 2000)
+    }
+    out.push("]}")
+}
+
+/// JSON has neither NaN nor infinity.
+fn put_number(mut out: str, value: Option<f64>) { if value is .Some(v) { if v.is_finite() { std.text.push_f64_shortest(mut out, v); return } }; out.push("null") }
+
+fn put_numbers(mut out: str, values: [Option<f64>]) {
+    out.push("[")
+    for i in 0..values.len() { if i > 0 { out.push(",") }; put_number(mut out, values[i]) }
+    out.push("]")
+}
+
+fn put_frame(mut out: str, f: lens.core.Frame, complete: bool) {
+    out.push("{\"from_ms\":")
+    put_number(mut out, .Some(f.from_ns.to_f64() / 1e6))
+    out.push(",\"step_ms\":")
+    put_number(mut out, .Some(f.step_ns.to_f64() / 1e6))
+    out.push(",\"complete\":$complete")
+}
+
+fn MetricRow.put_json(m: MetricRow, mut out: str) {
+    out.push("{\"service\":${std.json.encode(m.service)},\"name\":${std.json.encode(m.name)},\"unit\":${std.json.encode(m.unit)},\"description\":${std.json.encode(m.description)}")
+    out.push(",\"kind\":\"${m.kind.name()}\",\"series\":${m.series},\"last\":")
+    put_time(mut out, m.last_ns)
+    out.push(",\"shows\":\"${m.shows}\",\"values\":")
+    put_numbers(mut out, m.values)
+    out.push("}")
+}
+
+pub fn Metrics.put_json(m: Metrics, mut out: str) {
+    put_frame(mut out, m.frame, m.complete)
+    out.push(",\"metrics\":[")
+    for i in 0..m.rows.len() { if i > 0 { out.push(",") }; m.rows[i].put_json(mut out) }
+    out.push("]}")
+}
+
+/// Lines beyond this one come without their values, since no chart has room for more.
+const DRAWN_LINES: u64 = 8
+
+pub fn MetricDetail.put_json(d: MetricDetail, mut out: str) {
+    put_frame(mut out, d.frame, d.complete)
+    out.push(",\"about\":")
+    d.about.put_json(mut out)
+    out.push(",\"lines\":[")
+    for i in 0..d.lines.len() {
+        let l = d.lines[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"attributes\":${l.attributes},\"total\":")
+        put_number(mut out, .Some(l.overall.total))
+        out.push(",\"mean\":")
+        put_number(mut out, l.overall.mean)
+        out.push(",\"p95\":")
+        put_number(mut out, l.overall.p95)
+        if i < DRAWN_LINES { out.push(",\"values\":"); put_numbers(mut out, l.values) }
+        out.push("}")
+    }
+    out.push("]")
+    let sets: [(str, [Option<f64>])] = [("rate", d.rate), ("p50", d.p50), ("p95", d.p95), ("p99", d.p99)]
+    for (name, values) in sets { out.push(",\"$name\":"); put_numbers(mut out, values) }
+    out.push(",\"examples\":[")
+    for i in 0..d.examples.len() {
+        let e = d.examples[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"trace_id\":\"${e.trace.to_hex()}\",\"span_id\":\"${if e.span.is_none() { "" } else { e.span.to_hex() }}\",\"time_ms\":")
+        put_number(mut out, .Some(e.time_ns.to_f64() / 1e6))
+        out.push(",\"value\":")
+        put_number(mut out, .Some(e.value))
+        out.push("}")
     }
     out.push("]}")
 }

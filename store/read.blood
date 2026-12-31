@@ -2,7 +2,11 @@
 namespace lens.store
 
 /// A read-only view of a database that another process may be writing.
-pub linear struct Reader { priv db: bsqlite.Database }
+pub linear struct Reader {
+    priv db: bsqlite.Database
+    /// Files of version 1 have none. The writer adds the tables when it opens such a file.
+    priv has_metrics: bool
+}
 
 /// Opens the file, waiting out a writer that has it locked for a moment. bsqlite's own timeout
 /// only starts once a database is open.
@@ -22,16 +26,22 @@ pub fn Reader.open(path: str) -> Reader needs { std.sys.Clock, std.sys.Fs, std.s
     let db = open_when_free(path, key) catch { e => fail broken(e) }
     db.set_busy_timeout(std.time.millis(LOCK_WAIT_MS))
     let version = try { first_int(db.query("PRAGMA user_version")?) } catch { e => { bsqlite.Database.close(move db); fail broken(e) } }
-    if version != SCHEMA_VERSION {
+    if version != SCHEMA_VERSION && version != 1 {
         bsqlite.Database.close(move db)
         fail StoreError { reason: "the file is not a blood-lens database of version $SCHEMA_VERSION" }
     }
-    Reader { db: move db }
+    Reader { db: move db, has_metrics: version > 1 }
 }
 
 pub fn Reader.close(move r: Reader) needs { std.sys.Fs } {
-    let Reader { db } = move r
+    let Reader { db, .. } = move r
     bsqlite.Database.close(move db)
+}
+
+/// The whole session as one SQLite file, also while more arrives. bsqlite makes such copies in
+/// memory, up to 128 MiB.
+pub fn Reader.snapshot(mut r: Reader) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    r.db.export_bytes() catch { e => fail if e is .ResourceLimit { StoreError { reason: "it is larger than 128 MiB. To keep sessions of any size, start blood-lens with --db FILE" } } else { broken(e) } }
 }
 
 fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { if rows.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
@@ -124,6 +134,15 @@ struct Search {
     also: str = ""
     params: Vec<bsqlite.OwnedVal> = []
     out: Vec<Row> = []
+    /// When to give up, on the monotonic clock.
+    until: u64 = std.u64.MAX
+    late: bool = false
+}
+
+/// Whether time ran out. Asked between pages, so a search can overrun by one page.
+fn Search.is_late(mut s: Search) -> bool needs { std.sys.Clock } {
+    if s.until < std.u64.MAX && std.sys.Clock.now() >= s.until { s.late = true }
+    s.late
 }
 
 /// Adds a condition. `?` stands for the value, which is always bound, never pasted into the SQL.
@@ -144,8 +163,8 @@ fn Search.take(mut s: Search, q: LogQuery, rows: bsqlite.RowSet) -> bool {
     false
 }
 
-/// Reads logs with `after < id < before`, newest first.
-fn Search.scan(mut s: Search, mut db: bsqlite.Database, q: LogQuery, after: u64, before: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Reads logs with `after < id < before`, newest first. Returns whether to stop searching.
+fn Search.scan(mut s: Search, mut db: bsqlite.Database, q: LogQuery, after: u64, before: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let end = std.num.min(before, 9_223_372_036_854_775_807)
     let size = FIRST_PAGE
     let largest = LAST_PAGE
@@ -155,6 +174,7 @@ fn Search.scan(mut s: Search, mut db: bsqlite.Database, q: LogQuery, after: u64,
         if size < asked { largest = size }
         if s.take(q, rows) { return true }
         if rows.len() < size { return false }
+        if s.is_late() { return true }
         end = count_at(rows, rows.len() - 1, 0)
         size = std.num.min(size * 2, largest)
     }
@@ -162,7 +182,7 @@ fn Search.scan(mut s: Search, mut db: bsqlite.Database, q: LogQuery, after: u64,
 }
 
 /// Reads the logs before `before` that the index of `block` lists for `words`, newest first.
-fn Search.look_up(mut s: Search, mut db: bsqlite.Database, q: LogQuery, block: u64, words: str, before: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn Search.look_up(mut s: Search, mut db: bsqlite.Database, q: LogQuery, block: u64, words: str, before: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let hits = db.query_params("SELECT rowid FROM logs_fts_$block WHERE logs_fts_$block MATCH ?1 ORDER BY rowid DESC", [text(words)])?
     let i: u64 = 0
     while i < hits.len() {
@@ -183,6 +203,7 @@ fn Search.look_up(mut s: Search, mut db: bsqlite.Database, q: LogQuery, block: u
         while true {
             let rows = read_page(mut db, "SELECT $LOG_COLUMNS FROM logs WHERE id IN ($list) AND id < $end${s.also} ORDER BY id DESC", s.params, mut size)?
             if s.take(q, rows) { return true }
+            if s.is_late() { return true }
             if rows.len() < size { break }
             end = count_at(rows, rows.len() - 1, 0)
         }
@@ -190,10 +211,20 @@ fn Search.look_up(mut s: Search, mut db: bsqlite.Database, q: LogQuery, block: u
     false
 }
 
-fn search_snapshot(mut db: bsqlite.Database, q: LogQuery) -> Vec<Row> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// What a search found, newest first.
+@derive(Eq, Show)
+pub struct Found {
+    pub rows: Vec<Row>
+    /// False when time ran out before the search was over. Older matches may be missing.
+    pub complete: bool = true
+}
+
+fn Search.found(move s: Search) -> Found { Found { complete: !s.late, rows: s.out } }
+
+fn search_snapshot(mut db: bsqlite.Database, q: LogQuery, until: u64) -> Found needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let b = q.filter.bounds()
-    if b.severity_lo > b.severity_hi || q.limit == 0 { return [] }
-    let s = Search { services: Services.load(mut db)? }
+    if b.severity_lo > b.severity_hi || q.limit == 0 { return Found { rows: [] } }
+    let s = Search { services: Services.load(mut db)?, until }
     if b.trace is .Some(id) { s.with("trace_id = ?", trace_val(id)) }
     if b.span is .Some(id) { s.with("span_id = ?", span_val(id)) }
     if b.severity_lo > 0 { s.with("severity >= ?", .Int(b.severity_lo.to_i64())) }
@@ -202,18 +233,18 @@ fn search_snapshot(mut db: bsqlite.Database, q: LogQuery) -> Vec<Row> needs { st
     if q.until_ns < std.u64.MAX { s.with("time_ns <= ?", ns(q.until_ns)) }
     if b.service is .Some(name) {
         let ids = s.services.ids(name)
-        if ids == "()" { return [] }
+        if ids == "()" { return Found { rows: [] } }
         s.also.push(" AND resource_id IN $ids")
     }
     // A trace has few logs and an index of its own, so its words are not worth looking up.
     let words: Option<str> = if b.trace is .Some { .None } else { b.fts.clone() }
     let indexed = if words is .Some { indexed_to(mut db)? } else { 0 }
-    if s.scan(mut db, q, std.num.max(indexed, q.after_id), q.before_id)? { return s.out }
+    if s.scan(mut db, q, std.num.max(indexed, q.after_id), q.before_id)? { return (move s).found() }
     if words is .Some(query) {
         let stored = oldest_log(mut db)?
-        if stored == 0 { return s.out }
+        if stored == 0 { return (move s).found() }
         let oldest = std.num.max(stored, q.after_id.saturating_add(1))
-        if oldest > indexed { return s.out }
+        if oldest > indexed { return (move s).found() }
         let block = std.num.min(indexed, q.before_id) / BLOCK
         while block >= oldest / BLOCK {
             if s.look_up(mut db, q, block, query, q.before_id)? { break }
@@ -221,23 +252,29 @@ fn search_snapshot(mut db: bsqlite.Database, q: LogQuery) -> Vec<Row> needs { st
             block -= 1
         }
     }
-    s.out
+    (move s).found()
 }
 
 /// Runs `read` steps on one snapshot, so the writer cannot move rows between them.
-fn search_logs(mut db: bsqlite.Database, q: LogQuery) -> Vec<Row> needs { std.sys.Fs } fails { bsqlite.Error } {
+fn search_logs(mut db: bsqlite.Database, q: LogQuery, until: u64) -> Found needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("BEGIN")?
     let found = try {
-        let rows = search_snapshot(mut db, q)?
+        let out = search_snapshot(mut db, q, until)?
         let _ = db.exec("COMMIT")?
-        rows
+        out
     }
     settle(mut db, move found)?
 }
 
 /// The newest matching logs, newest first.
-pub fn Reader.search(mut r: Reader, q: LogQuery) -> Vec<Row> needs { std.sys.Fs } fails { StoreError } {
-    search_logs(mut r.db, q) catch { e => fail broken(e) }
+pub fn Reader.search(mut r: Reader, q: LogQuery) -> Vec<Row> needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let found = search_logs(mut r.db, q, std.u64.MAX) catch { e => fail broken(e) }
+    found.rows
+}
+
+/// Like `search`, but gives up after about `max_ns` with what it has found by then.
+pub fn Reader.search_within(mut r: Reader, q: LogQuery, max_ns: u64) -> Found needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    search_logs(mut r.db, q, std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
 }
 
 /// The ID of the log that arrived last, or 0.
@@ -340,22 +377,23 @@ pub struct Trace { pub spans: Vec<SpanRow>, pub logs: Vec<Row> }
 /// The most spans of a trace that are read. No screen shows more.
 const MAX_SPANS: u64 = 20_000
 
+const SPAN_COLUMNS: str = "resource_id,span_id,parent_id,scope,name,kind,start_ns,end_ns,status,status_message,flags,attributes,events,links"
+
+fn span_row(id: lens.core.TraceId, rows: bsqlite.RowSet, i: u64) -> lens.core.Span {
+    lens.core.Span {
+        trace: id, span: span_at(rows, i, 1), parent: span_at(rows, i, 2), scope: text_at(rows, i, 3), name: text_at(rows, i, 4)
+        kind: count_at(rows, i, 5).to_u8(), start_ns: count_at(rows, i, 6), end_ns: count_at(rows, i, 7)
+        status: lens.core.Status.from_code(int_at(rows, i, 8)), status_message: text_at(rows, i, 9), flags: count_at(rows, i, 10).to_u32()
+        attributes: text_at(rows, i, 11), events: text_at(rows, i, 12), links: text_at(rows, i, 13)
+    }
+}
+
 fn read_trace(mut db: bsqlite.Database, id: lens.core.TraceId, max_logs: u64) -> Trace needs { std.sys.Fs } fails { bsqlite.Error } {
     let services = Services.load(mut db)?
     let max_spans = MAX_SPANS
-    let rows = read_page(mut db, "SELECT resource_id,span_id,parent_id,scope,name,kind,start_ns,end_ns,status,status_message,flags,attributes,events,links FROM spans WHERE trace_id=?1 ORDER BY start_ns", [trace_val(id)], mut max_spans)?
+    let rows = read_page(mut db, "SELECT $SPAN_COLUMNS FROM spans WHERE trace_id=?1 ORDER BY start_ns", [trace_val(id)], mut max_spans)?
     let spans: Vec<SpanRow> = []
-    for i in 0..rows.len() {
-        spans.push(SpanRow {
-            service: services.name(count_at(rows, i, 0))
-            span: lens.core.Span {
-                trace: id, span: span_at(rows, i, 1), parent: span_at(rows, i, 2), scope: text_at(rows, i, 3), name: text_at(rows, i, 4)
-                kind: count_at(rows, i, 5).to_u8(), start_ns: count_at(rows, i, 6), end_ns: count_at(rows, i, 7)
-                status: lens.core.Status.from_code(int_at(rows, i, 8)), status_message: text_at(rows, i, 9), flags: count_at(rows, i, 10).to_u32()
-                attributes: text_at(rows, i, 11), events: text_at(rows, i, 12), links: text_at(rows, i, 13)
-            }
-        })
-    }
+    for i in 0..rows.len() { spans.push(SpanRow { service: services.name(count_at(rows, i, 0)), span: span_row(id, rows, i) }) }
     let most = max_logs
     let found = read_page(mut db, "SELECT $LOG_COLUMNS FROM logs WHERE trace_id=?1 ORDER BY id", [trace_val(id)], mut most)?
     let logs: Vec<Row> = []

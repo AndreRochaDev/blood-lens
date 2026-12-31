@@ -57,12 +57,16 @@ layer OldDatabase: std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, std
     fn verify() -> bool fails { std.sys.IoError } { as_io(try recovered("/t.db"))? is .Some(6 | 9 | 14) }
 }
 
+// Hundreds of simulated crashes, each with a database to open: about 20 s, or more on a busy machine.
+@timeout(ms: 180000)
 test "a power cut while a database is made leaves whole commits" {
     let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, NewDatabase } { std.sim.sim_fs_cut_sweep()? }
     assert s.baseline() && s.edges() > 10
     assert s.first_bad() == (0, false) && s.passed()
 }
 
+// Hundreds of simulated crashes, each with a database to open: about 20 s, or more on a busy machine.
+@timeout(ms: 180000)
 test "a power cut while a kept database grows leaves whole commits" {
     let s = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, OldDatabase } { std.sim.sim_fs_cut_sweep()? }
     assert s.baseline() && s.edges() > 10

@@ -1,0 +1,207 @@
+namespace lens.agent
+
+/// 2026-12-31T10:00:00Z
+const NOON: u64 = 1_798_711_200_000_000_000
+const SECOND: u64 = 1_000_000_000
+
+/// Five minutes past `NOON`.
+layer Later: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (NOON + 300 * SECOND).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn log(at: u64, severity: u8, move body: str, trace: u64, span: u64) -> lens.core.Log {
+    lens.core.Log { time_ns: at, observed_ns: at, severity, trace: lens.core.TraceId { lo: trace }, span: lens.core.SpanId { value: span }, signature: if severity >= lens.core.WARN { lens.core.signature(body) } else { 0 }, body }
+}
+
+fn span(trace: u64, id: u64, parent: u64, move name: str, start: u64, took: u64, status: lens.core.Status) -> lens.core.Span {
+    lens.core.Span { trace: lens.core.TraceId { lo: trace }, span: lens.core.SpanId { value: id }, parent: lens.core.SpanId { value: parent }, name, start_ns: start, end_ns: start + took, status, attributes: "{\"n\":$id}" }
+}
+
+/// Two runs of one service: the first fails with one error, the second, a minute later, with
+/// another one and more slowly.
+fn fill(path: str) needs { std.sys.Fs, std.sys.Random } fails { lens.store.StoreError } {
+    let disk = lens.store.Disk.open(path)?
+    defer lens.store.Disk.close(move disk)
+    let group = lens.core.Group { resource: lens.core.Resource { service: "api", attributes: "{\"service.name\":\"api\"}" } }
+    group.logs.push(log(NOON, 17, "user 1 not found", 1, 2))
+    group.logs.push(log(NOON + 1, 9, "say \"hi\"", 1, 1))
+    group.logs.push(log(NOON + 60 * SECOND, 17, "disk is full", 2, 0))
+    group.spans.push(span(1, 1, 0, "GET /", NOON, 10_000_000, .Unset))
+    group.spans.push(span(1, 2, 1, "query", NOON + 1_000_000, 2_000_000, .Error))
+    group.spans.push(span(1, 3, 1, "render", NOON + 4_000_000, 1_000_000, .Ok))
+    group.spans.push(span(2, 1, 0, "GET /", NOON + 60 * SECOND, 50_000_000, .Unset))
+    let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+}
+
+/// The text of a successful answer.
+fn ask(name: str, raw: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let result = call("/t.db", name, raw)
+    let text = if result.content[0] is .Text(t) { t.clone() } else { "" }
+    if result.is_error() { "ERROR $text" } else { text }
+}
+
+const RANGE: str = "\"since\":\"2026-12-31T09:59:00Z\",\"until\":\"2026-12-31T10:05:00Z\""
+const ONE: str = "00000000000000000000000000000001"
+
+/// Arguments that make each tool answer in full.
+fn example(name: str) -> str {
+    match name {
+        "list_services" => "{\"since\":\"2026-12-31T09:59:00Z\"}"
+        "tail_errors" | "search_traces" => "{$RANGE}"
+        "query_logs" => "{$RANGE,\"limit\":2}"
+        "diff_runs" => "{\"after_since\":\"2026-12-31T10:00:30Z\",\"after_until\":\"2026-12-31T10:05:00Z\"}"
+        _ => "{\"trace_id\":\"$ONE\"}"
+    }
+}
+
+test "every tool answers with the fields that its schema names" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        fill("/t.db")?
+        let _ = catalog()?
+        for t in tools()? {
+            let text = ask(t.name, example(t.name))
+            let answer = std.json.Doc.parse(text)?
+            let .Some(schema) = t.output_schema else { assert false; continue }
+            let wanted = std.json.Doc.parse(schema.as_str())?
+            let .Some(fields) = wanted.root().get("properties") else { assert false; continue }
+            let .Some(required) = wanted.root().get("required") else { assert false; continue }
+            let names = required.elems()
+            while names.next(required) is .Some(n) { assert answer.root().get(n.as_str() ?? "?").is_some() }
+            let c = std.json.Cursor.new(text)
+            while c.next_field()? is .Some(f) { assert fields.get(f.key_str()?).is_some() }
+        }
+    }
+}
+
+test "the tools find what happened" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        fill("/t.db")?
+        assert ask("list_services", example("list_services")).contains("\"logs\":3,\"error_logs\":2,\"last_seen\":\"2026-12-31T10:01:00.05Z\",\"requests\":2,\"failed_requests\":0,\"p50_ms\":10,\"p95_ms\":50}")
+        let errors = ask("tail_errors", example("tail_errors"))
+        assert errors.contains("\"message\":\"disk is full\",\"count\":1") && errors.contains("\"span\":\"query\"") && errors.contains("\"trace_ids\":[\"$ONE\"]")
+        assert ask("tail_errors", "{$RANGE,\"service\":\"web\"}").contains("\"problems\":[],\"more\":0")
+        assert ask("tail_errors", "{$RANGE,\"limit\":1}").contains("\"more\":2")
+        let first = ask("query_logs", example("query_logs"))
+        assert first.contains("disk is full") && first.contains("\"next_cursor\":\"2\"")
+        let rest = ask("query_logs", "{\"cursor\":\"2\"}")
+        assert rest.contains("user 1 not found") && !rest.contains("next_cursor")
+        assert ask("query_logs", "{\"query\":\"disk OR user\",\"service\":\"API\",\"min_severity\":\"warning\",\"trace_id\":\"$ONE\"}").contains("\"logs\":[{\"id\":1,")
+        assert ask("query_logs", "{\"service\":\"a\\\"b\\\\\"}") == "{\"logs\":[],\"complete\":true}"
+        let traces = ask("search_traces", "{$RANGE,\"errors_only\":true,\"name\":\"get\"}")
+        assert traces.contains("\"duration_ms\":10,\"spans\":3,\"failed_spans\":1") && traces.contains("\"more\":false")
+    }
+}
+
+test "a trace is shown as a tree" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        fill("/t.db")?
+        let all = ask("get_trace_waterfall", "{\"trace_id\":\"$ONE\"}")
+        assert all.contains("\"span_count\":3,\"failed_spans\":1") && all.contains("\"hidden_spans\":0}")
+        assert all.contains("{\"depth\":1,\"span_id\":\"0000000000000002\",\"service\":\"api\",\"name\":\"query\",\"offset_ms\":1,\"duration_ms\":2,\"error\":\"\",\"attributes\":{\"n\":2},\"logs\":[{\"severity\":\"ERROR\",\"body\":\"user 1 not found\"}]}")
+        let failed = ask("get_trace_waterfall", "{\"trace_id\":\"$ONE\",\"errors_only\":true,\"include_logs\":false}")
+        assert failed.contains("GET /") && failed.contains("query") && !failed.contains("render") && !failed.contains("\"logs\"") && failed.contains("\"hidden_spans\":1")
+        assert ask("get_trace_waterfall", "{\"trace_id\":\"$ONE\",\"max_depth\":0}").contains("\"hidden_spans\":2")
+        // This log names no span.
+        assert ask("get_trace_waterfall", "{\"trace_id\":\"00000000000000000000000000000002\"}").ends_with("\"hidden_spans\":0,\"logs\":[{\"severity\":\"ERROR\",\"body\":\"disk is full\"}]}")
+    }
+}
+
+test "every span is shown once, even when parents form a loop" (seed: u64, mut t: std.Tape) {
+    let count = t.pick(12)
+    let spans: Vec<lens.store.SpanRow> = []
+    for i in 0..count { spans.push(lens.store.SpanRow { service: "s", span: span(1, i + 1, t.pick(count + 2), "x", i, 1, if t.bool() { .Error } else { .Unset }) }) }
+    let seen: Vec<u64> = []
+    for p in tree_order(spans) { seen.push(p.at) }
+    seen.sort()
+    assert seen.len() == count
+    for i in 0..count { assert seen[i] == i }
+    let keep = leading_to_errors(lens.store.Trace { spans: spans.clone(), logs: [] })
+    for i in 0..count { if spans[i].span.status == .Error { assert keep[i] } }
+}
+
+test "two runs are compared" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        fill("/t.db")?
+        let diff = ask("diff_runs", example("diff_runs"))
+        assert diff.contains("\"new_errors\":[{\"service\":\"api\",\"severity\":\"ERROR\",\"message\":\"disk is full\"")
+        assert diff.contains("\"more_new_errors\":0,\"resolved_errors\":[") && diff.contains("user 1 not found") && diff.contains("\"continuing_errors\":0")
+        assert diff.contains("\"latency_changes\":[{\"service\":\"api\",\"span\":\"GET /\",\"before\":{\"count\":1,\"errors\":0,\"p50_ms\":10,\"p95_ms\":10},\"after\":{\"count\":1,\"errors\":0,\"p50_ms\":50,\"p95_ms\":50}}]")
+    }
+}
+
+test "an exported trace can be received again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        fill("/t.db")?
+        let doc = std.json.Value.parse(ask("export_repro_bundle", "{\"trace_id\":\"$ONE\"}"))?
+        let traces = doc.get("traces")?
+        let logs = doc.get("logs")?
+        let at = lens.core.Decoding { received_ns: 1 }
+        let spans = lens.core.decode_traces_json(lens.core.Redactor.off(), traces.encode(), at)?
+        assert spans.groups[0].resource.service == "api" && spans.groups[0].spans.len() == 3 && spans.groups[0].spans[0].name == "GET /"
+        assert lens.core.decode_logs_json(lens.core.Redactor.off(), logs.encode(), at)?.groups[0].logs.len() == 2
+    }
+}
+
+test "mistakes are explained" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        assert ask("list_services", "").starts_with("ERROR blood-lens is not running")
+        fill("/t.db")?
+        assert ask("query_logs", "{\"query\":\"a (b\"}") == "ERROR cannot read the query at character 2: this ( is never closed"
+        for (name, raw, why) in [
+            ("tail_errors", "{\"since\":\"yesterday\"}", "cannot read the time")
+            ("tail_errors", "{\"min_severity\":\"info\"}", "query_logs")
+            ("tail_errors", "{\"min_severity\":\"loud\"}", "is not a severity")
+            ("tail_errors", "{\"since\":\"1m\",\"until\":\"5m\"}", "after its end")
+            ("query_logs", "{\"cursor\":\"x\"}", "next_cursor")
+            ("query_logs", "{\"nonsense\":1}", "cannot read the arguments")
+            ("get_trace_waterfall", "{\"trace_id\":\"7\"}", "32 hex digits")
+            ("get_trace_waterfall", "{\"trace_id\":\"000000000000000000000000000000aa\"}", "there is no trace")
+            ("diff_runs", "{}", "cannot read the arguments")
+            ("drop_tables", "{}", "there is no tool")
+        ] {
+            let said = ask(name, raw)
+            assert said.starts_with("ERROR ") && said.contains(why)
+        }
+        assert read_resource("/t.db", "telemetry://status").is_some() && read_resource("/t.db", "telemetry://guide").is_some() && read_resource("/t.db", "file:///etc/passwd").is_none()
+    }
+}
+
+/// Secrets in every place that text can come from. Each contains `hunter2`.
+fn planted(mut t: std.Tape) -> str {
+    let secret = match t.pick(5) {
+        0 => "password=hunter2"
+        1 => "Authorization: Bearer hunter2hunter2hunter2"
+        2 => "{\"api_key\":\"hunter2\"}"
+        3 => "ghp_hunter2hunter2hunter2hunter2hunter2"
+        _ => "postgres://app:hunter2@db/x"
+    }
+    // Long enough to be cut in the middle of the secret.
+    "${std.text.repeat("x ", match t.pick(4) { 0 => 0, 1 => 240 + t.pick(12), 2 => 490 + t.pick(12), _ => 3 })}$secret"
+}
+
+test "no tool gives a secret away, even when it was stored" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Later } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let group = lens.core.Group { resource: lens.core.Resource { service: "api", attributes: "{\"service.name\":\"api\",\"db.password\":\"hunter2\"}" } }
+        for i in 1..=3 {
+            let l = log(NOON + i, 17, planted(mut t), 1, 1)
+            l.attributes = "{\"user.token\":\"hunter2\",\"note\":${std.json.encode(planted(mut t))}}"
+            group.logs.push(move l)
+            let s = span(1, i, i - 1, planted(mut t), NOON + i, 5, .Error)
+            s.attributes = "{\"http.cookie\":\"hunter2\",\"note\":${std.json.encode(planted(mut t))}}"
+            s.events = "[{\"time_ns\":\"1\",\"name\":\"exception\",\"attributes\":{\"exception.message\":${std.json.encode(planted(mut t))},\"secret\":\"hunter2\"}}]"
+            if t.bool() { s.status_message = planted(mut t) }
+            group.spans.push(move s)
+        }
+        let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        for tool in tools()? {
+            let said = ask(tool.name, example(tool.name))
+            assert !said.starts_with("ERROR")
+            assert !said.contains("hunter")
+        }
+    }
+}

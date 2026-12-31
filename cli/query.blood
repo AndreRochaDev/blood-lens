@@ -30,7 +30,7 @@ fn open_reader(from: Where) -> lens.store.Reader needs { std.sys.Clock, std.sys.
     let live = if from.db is .None { live_path(from.port) } else { "" }
     let path = from.db ?? live
     if !(std.sys.Fs.exists(path) ?? false) {
-        fail Stop { message: if from.db is .Some { "there is no file $path" } else { "blood-lens is not running on port ${from.port}. Start it, or name a file with --db" } }
+        fail Stop { message: if from.db is .Some { "there is no file $path" } else { "blood-lens is not running on port ${from.port}, or it was started with --db. In that case, use the same --db here" } }
     }
     lens.store.Reader.open(path) catch { lens.store.StoreError { reason } => fail Stop { message: "cannot read $path: $reason" } }
 }
@@ -141,4 +141,46 @@ fn errors(a: ErrorsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         put_log(mut out, look, row.latest, day)
     }
     let _ = print(out)
+}
+
+/// How long the metrics may be read. Millions of points would take longer than anybody waits.
+const METRICS_NS: u64 = 5_000_000_000
+
+fn metrics(a: MetricsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let look = look_now()
+    let since = since_ns(a.since, std.sys.Clock.wall().ns.to_u64())?
+    let r = open_reader(a.from)?
+    defer lens.store.Reader.close(move r)
+    let found = r.metrics(lens.store.MetricQuery { service: a.service.clone(), name: a.name.clone() ?? "", since_ns: since, steps: 30 }, METRICS_NS) catch { e => fail failed(e) }
+    let t = Table { rows: [["SERVICE", "METRIC", "NOW", "OVER TIME", "SHOWS"]] }
+    for m in found.rows {
+        let now: Option<f64> = .None
+        for v in m.values { if v is .Some(_) { now = v } }
+        let kind = m.kind.name()
+        t.rows.push([plain(m.service), plain(m.name), if now is .Some(v) { plain(quantity(v, m.unit, m.shows == "per second")) } else { "-" }, small_line(m.values), if m.shows == "" { kind } else { "$kind, ${m.shows}" }])
+    }
+    let out = ""
+    put_table(mut out, look, t)
+    let _ = print(out)
+    if !found.complete { std.sys.Stdio.eprintln("blood-lens: there is more than could be read in time. --since, --service or a name makes it less") }
+}
+
+fn export_trace(a: ExportArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let .Some(id) = lens.core.TraceId.from_hex(a.id) else { fail Stop { message: "a trace ID is 32 hex digits; `blood-lens traces` lists them" } }
+    let rx = lens.core.Redactor.new([]) catch { e => fail Stop { message: "cannot hide secrets: ${std.text.show(e)}" } }
+    let r = open_reader(a.from)?
+    defer lens.store.Reader.close(move r)
+    let (spans, logs) = lens.agent.bundle(mut r, rx, id) catch {
+        lens.agent.Refused { .. } => fail Stop { message: "there is no trace ${id.to_hex()}" }
+        lens.store.StoreError { reason } => fail Stop { message: "cannot export: $reason" }
+    }
+    let _ = print("$spans\n$logs\n")
+}
+
+/// Serves until the agent closes standard input. An agent may start this before `blood-lens` runs,
+/// so without `--db` a missing database is not a mistake.
+fn serve_agent(from: Where) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let path = from.db ?? live_path(from.port)
+    if from.db is .Some && !(std.sys.Fs.exists(path) ?? false) { fail Stop { message: "there is no file $path" } }
+    lens.agent.serve_stdio(path) catch { lens.agent.Failed { reason } => fail Stop { message: "MCP has ended: $reason" } }
 }

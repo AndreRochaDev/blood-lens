@@ -1,0 +1,178 @@
+/// Writes stored telemetry as OTLP/JSON, so that a failure can be sent again or kept as a test.
+/// Reading the result back gives the same records.
+namespace lens.core
+
+/// Appends plain JSON as an OTLP `AnyValue`.
+fn put_plain(v: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match v.kind()? {
+        .Str => { out.push_str("{\"stringValue\":"); out.push_bytes(v.raw()?); out.push_byte('}') }
+        .Bool => { out.push_str("{\"boolValue\":"); out.push_bytes(v.raw()?); out.push_byte('}') }
+        .Null => out.push_str("{}")
+        .Number => match try v.as_i64() {
+            .Ok(n) => { out.push_str("{\"intValue\":\""); out.push_i64(n); out.push_str("\"}") }
+            .Err(_) => { out.push_str("{\"doubleValue\":"); out.push_bytes(v.raw()?); out.push_byte('}') }
+        }
+        .Array => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            let items = v
+            let first = true
+            while items.next_elem()? is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                put_plain(item, mut out)?
+            }
+            out.push_str("]}}")
+        }
+        .Object => { out.push_str("{\"kvlistValue\":{\"values\":"); put_key_values(v, mut out)?; out.push_str("}}") }
+    }
+}
+
+/// Appends a JSON object as a list of OTLP `KeyValue`.
+fn put_key_values(object: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    out.push_byte('[')
+    let fields = object
+    let first = true
+    while fields.next_field()? is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out, f.key_str()?)
+        out.push_str(",\"value\":")
+        put_plain(f.value, mut out)?
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"$name\":")
+    std.json.push_str(mut out, value)
+}
+
+fn put_resource(r: Resource, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(r.attributes)
+    if c.get_field("service.name")?.is_some() { out.push_str("{\"attributes\":"); put_key_values(c, mut out)?; out.push_byte('}'); return }
+    // Piped lines have a service without the attribute that OTLP names it with.
+    out.push_str("{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":")
+    std.json.push_str(mut out, r.service)
+    out.push_str("}}")
+    let rest = std.bytes.Bytes.new()
+    put_key_values(c, mut rest)?
+    let others = std.bytes.Bytes.into_str_lossy(move rest)
+    if others != "[]" { out.push_byte(','); out.push_str(others[1..others.len() - 1]) }
+    out.push_str("]}")
+}
+
+fn put_log_record(l: Log, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    out.push_str("{\"timeUnixNano\":\"${l.time_ns}\",\"observedTimeUnixNano\":\"${l.observed_ns}\",\"severityNumber\":${l.severity}")
+    if l.severity_text != "" { put_field(mut out, "severityText", l.severity_text) }
+    if !l.trace.is_none() { put_field(mut out, "traceId", l.trace.to_hex()) }
+    if !l.span.is_none() { put_field(mut out, "spanId", l.span.to_hex()) }
+    out.push_str(",\"body\":{\"stringValue\":")
+    std.json.push_str(mut out, l.body)
+    out.push_str("},\"attributes\":")
+    put_key_values(std.json.Cursor.new(l.attributes), mut out)?
+    out.push_byte('}')
+}
+
+fn put_events(events: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    out.push_byte('[')
+    let items = std.json.Cursor.new(events)
+    let first = true
+    while items.next_elem()? is .Some(e) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"timeUnixNano\":\"${e.str_or("time_ns", "0")?}\"")
+        put_field(mut out, "name", e.str_or("name", "")?)
+        out.push_str(",\"attributes\":")
+        put_key_values(e.field("attributes")?, mut out)?
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+fn put_links(links: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    out.push_byte('[')
+    let items = std.json.Cursor.new(links)
+    let first = true
+    while items.next_elem()? is .Some(l) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"traceId\":")
+        std.json.push_str(mut out, l.str_or("trace_id", "")?)
+        put_field(mut out, "spanId", l.str_or("span_id", "")?)
+        out.push_str(",\"attributes\":")
+        put_key_values(l.field("attributes")?, mut out)?
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+fn put_span(s: Span, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    out.push_str("{\"traceId\":\"${s.trace.to_hex()}\",\"spanId\":\"${s.span.to_hex()}\"")
+    if !s.parent.is_none() { put_field(mut out, "parentSpanId", s.parent.to_hex()) }
+    put_field(mut out, "name", s.name)
+    out.push_str(",\"kind\":${s.kind},\"startTimeUnixNano\":\"${s.start_ns}\",\"endTimeUnixNano\":\"${s.end_ns}\",\"flags\":${s.flags},\"status\":{\"code\":${s.status.code()}")
+    if s.status_message != "" { put_field(mut out, "message", s.status_message) }
+    out.push_str("},\"attributes\":")
+    put_key_values(std.json.Cursor.new(s.attributes), mut out)?
+    out.push_str(",\"events\":")
+    put_events(s.events, mut out)?
+    out.push_str(",\"links\":")
+    put_links(s.links, mut out)?
+    out.push_byte('}')
+}
+
+fn write_logs(b: Batch) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resourceLogs\":[")
+    let first = true
+    for g in b.groups {
+        if g.logs.is_empty() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"resource\":")
+        put_resource(g.resource, mut out)?
+        // The name of the scope is among the attributes of each log.
+        out.push_str(",\"scopeLogs\":[{\"logRecords\":[")
+        for i in 0..g.logs.len() { if i > 0 { out.push_byte(',') }; put_log_record(g.logs[i], mut out)? }
+        out.push_str("]}]}")
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn write_spans(b: Batch) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resourceSpans\":[")
+    let first = true
+    for g in b.groups {
+        if g.spans.is_empty() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"resource\":")
+        put_resource(g.resource, mut out)?
+        out.push_str(",\"scopeSpans\":[")
+        for i in 0..g.spans.len() {
+            let s = g.spans[i]
+            if i == 0 || g.spans[i - 1].scope != s.scope {
+                if i > 0 { out.push_str("]},") }
+                out.push_str("{\"scope\":{\"name\":")
+                std.json.push_str(mut out, s.scope)
+                out.push_str("},\"spans\":[")
+            } else { out.push_byte(',') }
+            put_span(s, mut out)?
+        }
+        out.push_str("]}]}")
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn unreadable(e: std.json.Bad) -> BadPayload { BadPayload { at: 0, reason: "a stored record is damaged: ${e.format()}" } }
+
+/// The logs as an `ExportLogsServiceRequest`.
+pub fn Batch.logs_to_otlp_json(b: Batch) -> str fails { BadPayload } { write_logs(b) catch { e => fail unreadable(e) } }
+
+/// The spans as an `ExportTraceServiceRequest`.
+pub fn Batch.spans_to_otlp_json(b: Batch) -> str fails { BadPayload } { write_spans(b) catch { e => fail unreadable(e) } }

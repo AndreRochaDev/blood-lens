@@ -218,6 +218,7 @@ fn read_request(rx: Redactor, data: [u8], d: Decoding, signal: Signal) -> Batch 
     let (in_groups, in_scopes, in_records) = match signal {
         .Logs => ("resourceLogs", "scopeLogs", "logRecords")
         .Traces => ("resourceSpans", "scopeSpans", "spans")
+        .Metrics => ("resourceMetrics", "scopeMetrics", "metrics")
     }
     let batch = Batch {}
     let .Some(groups) = array_in(top, in_groups)? else { return batch }
@@ -241,10 +242,11 @@ fn read_request(rx: Redactor, data: [u8], d: Decoding, signal: Signal) -> Batch 
                         .Some(span) => group.spans.push(move span)
                         .None => batch.rejected += 1
                     }
+                    .Metrics => take_metric(mut batch, mut group, metric_of(rx, r, scope, d)?)
                 }
             }
         }
-        if group.logs.len() + group.spans.len() > 0 { batch.groups.push(move group) }
+        if !group.is_empty() { batch.groups.push(move group) }
     }
     batch
 }

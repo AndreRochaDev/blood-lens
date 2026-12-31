@@ -1,7 +1,7 @@
 /// Keeps the database under its size limit by deleting the oldest telemetry.
 namespace lens.store
 
-/// The most logs, and the most traces, that one step deletes. It bounds how long the writer waits.
+/// The most logs, traces and metric points that one step deletes. It bounds how long the writer waits.
 const SWEEP_ROWS: u64 = 20_000
 
 /// Bytes in use. Pages freed by earlier sweeps are reused, so they do not count.
@@ -32,6 +32,12 @@ fn drop_traces(mut db: bsqlite.Database, count: u64) needs { std.sys.Fs } fails 
     let _ = db.exec_params("DELETE FROM traces WHERE start_ns <= ?1", [move cut])?
 }
 
+/// Deletes the points before `cut`, and the series that had no newer ones.
+fn drop_points(mut db: bsqlite.Database, cut: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DELETE FROM points WHERE id < $cut")?
+    let _ = db.exec("DELETE FROM series WHERE last_point < $cut")?
+}
+
 /// A twentieth of `n`, at least one, at most `SWEEP_ROWS`.
 fn share(n: u64) -> u64 { std.num.clamp(n / 20, 1, SWEEP_ROWS) }
 
@@ -43,11 +49,17 @@ pub fn Disk.sweep(mut d: Disk, max_bytes: u64) -> bool needs { std.sys.Fs } fail
         if used_bytes(mut d.db)? <= max_bytes { return false }
         let oldest = oldest_log(mut d.db)?
         let traces = first_int(d.db.query("SELECT count(*) FROM traces")?).to_u64()
-        if oldest == 0 && traces == 0 { return false }
+        let point = first_int(d.db.query("SELECT id FROM points ORDER BY id LIMIT 1")?).to_u64()
+        if oldest == 0 && traces == 0 && point == 0 { return false }
         let _ = d.db.exec("BEGIN IMMEDIATE")?
         let done = try {
             if oldest > 0 { drop_logs(mut d.db, oldest, oldest + share(d.next_id - oldest))? }
             if traces > 0 { drop_traces(mut d.db, share(traces))? }
+            if point > 0 {
+                let newest = first_int(d.db.query("SELECT id FROM points ORDER BY id DESC LIMIT 1")?).to_u64()
+                drop_points(mut d.db, point + share(newest + 1 - point))?
+                d.series.clear()
+            }
             let _ = d.db.exec("COMMIT")?
         }
         settle(mut d.db, move done)?

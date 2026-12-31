@@ -3,6 +3,9 @@ namespace lens.web
 /// Searches that run at the same time, and those that may wait for their turn.
 const SEARCHES: u64 = 2
 const WAITING_SEARCHES: u64 = 16
+/// Room for the largest snapshot, 128 MiB, and its head. The server closes the connection without
+/// a word when an answer is larger than it allows.
+const LARGEST_ANSWER: u64 = 135_000_000
 
 /// What the page's server and the rest of the program tell each other.
 pub struct Link {
@@ -14,21 +17,30 @@ pub struct Link {
 
 pub fn Link.new() -> Link { Link { stop: std.sync.Atomic.new(false), pages: std.sync.Atomic.new(0u64) } }
 
+/// Where the telemetry on the page comes from.
+pub enum From {
+    /// It keeps arriving at this address.
+    Receiver { address: str }
+    /// It was saved to a file of this name.
+    Saved { name: str }
+}
+
 layer Ticker.Until(link: Link): http.Ticker {
     fn on_tick(_now_ms: u64) -> http.TickAction { if link.stop.load(.Acquire) { .Stop } else { .Continue } }
 }
 
 /// Serves the page on `listener`, reading the database at `path`, until `link.stop` is set.
-/// `receiver` is the address that programs send OpenTelemetry to.
-pub fn serve(listener: std.os.Fd, path: str, receiver: str, link: Link) needs {
+pub fn serve(listener: std.os.Fd, path: str, from: From, link: Link) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-} fails { std.sys.IoError, std.os.Errno, http.RouteConflict, http.WorkerLimitExceeded } {
+} fails { std.sys.IoError, std.os.Errno, http.RouteConflict, http.WorkerLimitExceeded, mcp.Error, mcp.http.Error } {
     let run = std.enc.hex_str(std.sys.Random.bytes(8)?)
+    let agents: std.sync.Shared<std.sync.Mutex<mcp.http.Server>> = std.sync.Shared.new_mutex(new_agents()?)
+    defer std.sync.Shared.release_mutex(move agents)
     let options = http.ServeOptions { tick_ms: .Some(100), drain_ms: 300 }
     provide { http.SseHub.Memory(http.SseHubConfig {}), Follows.Queue(MAX_PAGES * 4) } {
-        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WAITING_SEARCHES }, workers: SEARCHES })?
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WAITING_SEARCHES }, workers: SEARCHES, max_response_bytes: LARGEST_ANSWER })?
         defer pool.release()
-        provide { WorkerHandler.Search(path, run), Exchange.Web(path, run, receiver), Ticker.Until(link) } {
+        provide { WorkerHandler.Search(path, run, agents), Exchange.Web(path, run, from, agents), Ticker.Until(link) } {
             scope {
                 let follower = fork { run_follower(path, run, link) }
                 let workers = fork { pool.run() }

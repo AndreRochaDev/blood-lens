@@ -1,0 +1,104 @@
+/// Sending the logs and spans of a Blood program to BloodLens.
+namespace lens.log
+
+/// Room for this many events between the program and the task that sends them.
+const ROOM: u64 = 65_536
+/// Events sent in one request, at most.
+const BATCH: u64 = 2_048
+/// How often a running program checks whether events were lost.
+const WATCH_NS: u64 = 1_000_000_000
+
+/// The exporter's settings for a dashboard on the same machine: events show up within a tenth of a
+/// second, and a program barely waits at its end when BloodLens is not running.
+///
+/// The address and the service name can be changed with the usual variables, such as
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME`.
+pub fn settings(service: str) -> otel.http.LogSink.Config needs { std.sys.Env } fails { otel.Error, otel.http.Error } {
+    let config = otel.http.LogSink.Config.from_env(service)?
+    config.min_level = .Debug
+    config.batch_size = BATCH
+    config.flush_interval = std.time.millis(100)
+    config.shutdown_timeout = std.time.millis(1_000)
+    hurry(mut config.logs)
+    hurry(mut config.traces)
+    config
+}
+
+/// Retries still bridge a moment in which BloodLens is busy, but never add up to a noticeable wait.
+fn hurry(mut to: otel.http.Config) {
+    to.initial_backoff = std.time.millis(20)
+    to.max_backoff = std.time.millis(100)
+}
+
+/// The queue between the program and the task that sends. A full queue drops events and counts them;
+/// it never holds the program up.
+pub fn queue() -> otel.http.Queue fails { otel.http.Error } { otel.http.Queue.new(ROOM)? }
+
+/// Runs `body` while a background task sends what it logs. Events that had to be dropped are
+/// reported to BloodLens as a warning, so that a gap is never mistaken for silence.
+///
+/// Install the exporter inside `body`, and the HTTP client outside of `run`:
+///
+/// ```blood
+/// let config = lens.log.settings("shop")?
+/// let queue = lens.log.queue()?
+/// defer queue.close()
+/// provide { std.Log.Null, tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()) } {
+///     lens.log.run<()>(queue, config, { =>
+///         provide { otel.http.LogSink(queue, config.min_level) } { serve() }
+///     })?
+/// }
+/// ```
+///
+/// To log to the terminal as well, put `log.Stderr(..)` right after `std.Log.Null`. The complete
+/// program is in `examples/shop`.
+///
+/// A forked task does not inherit the active span: pass `span.context()` to `std.Log.span_at`.
+@inline
+pub fn run<R: ?Discard>(
+    queue: otel.http.Queue,
+    config: otel.http.LogSink.Config,
+    body: () -> R from { body } fails E,
+) -> R needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { otel.http.Error, E } {
+    let done = std.sync.Channel.new<()>(1)
+    defer { let _ = std.sync.Channel.into_vec<()>(move done) }
+    scope {
+        let watch = fork { watch_losses(queue, config, done) }
+        defer {
+            done.close()
+            watch.join_ok()
+        }
+        otel.http.with_worker<R>(queue, config, body)?
+    }
+}
+
+/// Reports newly dropped events about once a second, and what is left when the program ends.
+fn watch_losses(queue: otel.http.Queue, config: otel.http.LogSink.Config, done: std.sync.Channel<()>) needs { http.Client, std.sys.Clock } {
+    let sender = otel.http.Exporter.new(config.logs.clone())
+    let told: u64 = 0
+    loop {
+        let ended = done.recv_timeout(WATCH_NS) is .Err(.Closed)
+        let dropped = queue.dropped()
+        if dropped > told && report(mut sender, config.service_name, dropped - told) { told = dropped }
+        if ended { break }
+    }
+}
+
+/// Whether the warning arrived. If not, the next one covers these events too.
+fn report(mut sender: otel.http.Exporter, service: str, lost: u64) -> bool needs { http.Client, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let warning = otel.LogRecord {
+        time_unix_nano: now,
+        severity_number: .Warn,
+        severity_text: "WARN",
+        body: .Some(.Str("$lost log events or spans are missing here: the program logged faster than they could be sent")),
+    }
+    let request = otel.ExportLogsRequest {
+        resource_logs: [otel.ResourceLogs {
+            resource: otel.Resource.with_service_name(service),
+            scope_logs: [otel.ScopeLogs { scope: otel.Scope.new("lens.log", "0.1.0"), log_records: [move warning] }],
+        }],
+    }
+    let arrived: Option<otel.ExportLogsResponse> = try sender.export_logs(request)
+    arrived is .Some(_)
+}

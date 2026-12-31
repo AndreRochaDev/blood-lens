@@ -1,0 +1,168 @@
+/// The tools that list and search. Each returns one JSON object.
+namespace lens.agent
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ServicesArgs { since: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ErrorsArgs { since: Option<str>, until: Option<str>, service: Option<str>, min_severity: Option<str>, limit: Option<u64> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct LogsArgs { query: Option<str>, service: Option<str>, min_severity: Option<str>, trace_id: Option<str>, since: Option<str>, until: Option<str>, limit: Option<u64>, cursor: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TracesArgs { service: Option<str>, name: Option<str>, min_duration_ms: Option<u64>, errors_only: Option<bool>, since: Option<str>, until: Option<str>, limit: Option<u64> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct BundleArgs { trace_id: str }
+
+const MAX_SERVICES: u64 = 50
+
+fn list_services(mut r: lens.store.Reader, a: Asked, args: ServicesArgs) -> str needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let w = window(args.since, .None, 60 * MINUTE_NS, a.wall_ns)?
+    let totals = r.services()?
+    let timings = r.request_timings(w, a.left())?
+    let out = "{"
+    put_window(mut out, w, a.wall_ns)
+    out.push(",\"services\":[")
+    for i in 0..std.num.min(totals.len(), MAX_SERVICES) {
+        let s = totals[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"service\":${std.json.encode(s.service)},\"logs\":${s.logs},\"error_logs\":${s.error_logs},\"last_seen\":")
+        lens.store.put_time(mut out, s.last_ns)
+        for t in timings.items {
+            if t.service != s.service { continue }
+            out.push(",\"requests\":${t.count},\"failed_requests\":${t.errors},\"p50_ms\":")
+            put_ms(mut out, t.p50_ns)
+            out.push(",\"p95_ms\":")
+            put_ms(mut out, t.p95_ns)
+        }
+        out.push("}")
+    }
+    out.push("],\"more\":${totals.len().saturating_sub(MAX_SERVICES)},\"complete\":${timings.complete}}")
+    out
+}
+
+fn put_problem(mut out: str, rx: lens.core.Redactor, p: lens.store.Problem) {
+    // Cleaned before it is cut, so that no part of a secret is left at the end.
+    let message = rx.clean(p.message)
+    out.push("{\"service\":${std.json.encode(p.service)},\"severity\":\"${lens.core.severity_name(p.severity)}\"")
+    if p.span_name != "" { out.push(",\"span\":${std.json.encode(p.span_name)}") }
+    out.push(",\"message\":${std.json.encode(lens.store.prefix(message, MESSAGE_BYTES))}")
+    if message.len() > MESSAGE_BYTES { out.push(",\"message_bytes\":${message.len()}") }
+    out.push(",\"count\":${p.count},\"first\":")
+    lens.store.put_time(mut out, p.first_ns)
+    out.push(",\"last\":")
+    lens.store.put_time(mut out, p.last_ns)
+    out.push(",\"trace_ids\":[")
+    for i in 0..p.traces.len() { if i > 0 { out.push(",") }; out.push("\"${p.traces[i].to_hex()}\"") }
+    out.push("]}")
+}
+
+fn tail_errors(mut r: lens.store.Reader, rx: lens.core.Redactor, a: Asked, args: ErrorsArgs) -> str needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let w = window(args.since, args.until, 60 * MINUTE_NS, a.wall_ns)?
+    let limit = std.num.clamp(args.limit ?? 10, 1, 50)
+    let floor = floor_of(args.min_severity, lens.core.ERROR)?
+    if floor < lens.core.WARN { fail Refused { reason: "tail_errors groups warnings and errors only; use query_logs for lower severities" } }
+    let found = r.problems(w, floor, a.left())?
+    let out = "{"
+    put_window(mut out, w, a.wall_ns)
+    out.push(",\"problems\":[")
+    let (shown, more): (u64, u64) = (0, 0)
+    for p in found.items {
+        if !same_service(args.service, p.service) { continue }
+        if shown == limit { more += 1; continue }
+        if shown > 0 { out.push(",") }
+        put_problem(mut out, rx, p)
+        shown += 1
+    }
+    out.push("],\"more\":$more,\"complete\":${found.complete}}")
+    out
+}
+
+/// Joins a search and the separate conditions into one filter.
+fn filter_of(args: LogsArgs) -> lens.core.Filter fails { Refused } {
+    let given = args.query ?? ""
+    // Checked by itself first, so that the place of a mistake is right.
+    let alone = lens.core.Filter.parse(given) catch { lens.core.BadQuery { at, reason } => fail Refused { reason: "cannot read the query at character $at: $reason" } }
+    let text = if given.trim().is_empty() { "" } else { "($given)" }
+    if args.service is .Some(name) { text.push(" service=${quoted(name)}") }
+    if args.min_severity is .Some(_) { text.push(" level>=${std.text.ascii_lower_str(lens.core.severity_name(floor_of(args.min_severity, 1)?))}") }
+    if args.trace_id is .Some(id) { text.push(" trace:${trace_id(id)?.to_hex()}") }
+    if text == "" { return alone }
+    lens.core.Filter.parse(text) catch { lens.core.BadQuery { reason, .. } => fail Refused { reason: "cannot read the query: $reason" } }
+}
+
+fn query_logs(mut r: lens.store.Reader, rx: lens.core.Redactor, a: Asked, args: LogsArgs) -> str needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let limit = std.num.clamp(args.limit ?? 50, 1, 200)
+    let before_id = if args.cursor is .Some(text) { std.num.parse_u64(text) catch { _ => fail Refused { reason: "the cursor must be a next_cursor from an earlier answer" } } } else { std.u64.MAX }
+    let now = a.wall_ns
+    let w = lens.store.Window {
+        since_ns: if args.since is .Some(text) { moment(text, now)? } else { 0 }
+        until_ns: if args.until is .Some(text) { moment(text, now)? } else { std.u64.MAX }
+    }
+    let found = r.search_within(lens.store.LogQuery { filter: filter_of(args)?, limit, before_id, since_ns: w.since_ns, until_ns: w.until_ns }, a.left())?
+    let out = "{\"logs\":["
+    for i in 0..found.rows.len() {
+        if i > 0 { out.push(",") }
+        found.rows[i].log.body = rx.clean(found.rows[i].log.body)
+        found.rows[i].put_json(mut out, 1000)
+    }
+    out.push("]")
+    if found.rows.len() == limit { out.push(",\"next_cursor\":\"${found.rows[limit - 1].id}\"") }
+    out.push(",\"complete\":${found.complete}}")
+    out
+}
+
+fn search_traces(mut r: lens.store.Reader, a: Asked, args: TracesArgs) -> str needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let w = window(args.since, args.until, 24 * 60 * MINUTE_NS, a.wall_ns)?
+    let limit = std.num.clamp(args.limit ?? 20, 1, 100)
+    let rows = r.traces(lens.store.TraceQuery {
+        service: args.service.clone(), name: args.name.clone() ?? "", min_duration_ns: (args.min_duration_ms ?? 0).saturating_mul(1_000_000), errors_only: args.errors_only ?? false
+        with_spans: true, since_ns: w.since_ns, until_ns: w.until_ns, limit: limit + 1
+    })?
+    let out = "{"
+    put_window(mut out, w, a.wall_ns)
+    out.push(",\"traces\":[")
+    for i in 0..std.num.min(rows.len(), limit) {
+        let t = rows[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"trace_id\":\"${t.trace.to_hex()}\",\"name\":${std.json.encode(t.root_name)},\"service\":${std.json.encode(t.service)},\"start\":")
+        lens.store.put_time(mut out, t.start_ns)
+        out.push(",\"duration_ms\":")
+        put_ms(mut out, t.duration_ns)
+        out.push(",\"spans\":${t.spans},\"failed_spans\":${t.error_spans},\"logs\":${t.logs},\"error_logs\":${t.error_logs}}")
+    }
+    out.push("],\"more\":${rows.len() > limit}}")
+    out
+}
+
+/// A larger bundle would fill the memory of the agent that asked for it.
+const BUNDLE_BYTES: u64 = 400_000
+
+/// The spans and the logs of a trace as two OTLP/JSON requests, without secrets.
+pub fn bundle(mut r: lens.store.Reader, rx: lens.core.Redactor, id: lens.core.TraceId) -> (str, str) needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let batch = r.bundle(id)?
+    if batch.groups.is_empty() { fail Refused { reason: "there is no trace ${id.to_hex()}; search_traces lists them" } }
+    let at = lens.core.Decoding { received_ns: 0 }
+    try {
+        // Reading a request removes its secrets.
+        let spans = lens.core.decode_traces_json(rx, batch.spans_to_otlp_json()?, at)?
+        let logs = lens.core.decode_logs_json(rx, batch.logs_to_otlp_json()?, at)?
+        (spans.spans_to_otlp_json()?, logs.logs_to_otlp_json()?)
+    } catch { e => fail damaged(e) }
+}
+
+fn damaged(e: lens.core.BadPayload) -> lens.store.StoreError { lens.store.StoreError { reason: e.reason.clone() } }
+
+fn export_repro_bundle(mut r: lens.store.Reader, rx: lens.core.Redactor, args: BundleArgs) -> str needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let id = trace_id(args.trace_id)?
+    let (spans, logs) = bundle(mut r, rx, id)?
+    if spans.len() + logs.len() > BUNDLE_BYTES { fail Refused { reason: "this trace takes ${(spans.len() + logs.len()) / 1000} kB, too much for one answer. Run `blood-lens export ${id.to_hex()} > trace.jsonl` instead" } }
+    "{\"trace_id\":\"${id.to_hex()}\",\"traces\":$spans,\"logs\":$logs}"
+}

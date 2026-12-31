@@ -7,11 +7,14 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "lens.agent", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "lens.core" }
         Dep { name: "lens.ingest", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "lens.store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "lens.tui", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "lens.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]

@@ -1,0 +1,77 @@
+/// What every tool shares: reading its arguments, and writing times and numbers.
+namespace lens.agent
+
+/// Why a question cannot be answered, in words that help to ask it better.
+@derive(Eq, Show)
+pub struct Refused { pub reason: str }
+
+/// How long one question may take. A tool that runs out of time answers with what it has.
+const BUDGET_NS: u64 = 2_000_000_000
+const MINUTE_NS: u64 = 60_000_000_000
+/// The longest message in a summary.
+const MESSAGE_BYTES: u64 = 500
+
+/// When a question was asked and when its answer is due, on two clocks.
+@derive(Copy)
+struct Asked { wall_ns: u64, until_ns: u64 }
+
+fn Asked.now() -> Asked needs { std.sys.Clock } {
+    Asked { wall_ns: std.sys.Clock.wall().ns.to_u64(), until_ns: std.sys.Clock.now().saturating_add(BUDGET_NS) }
+}
+
+fn Asked.left(a: Asked) -> u64 needs { std.sys.Clock } { a.until_ns.saturating_sub(std.sys.Clock.now()) }
+
+/// Reads an age such as `15m`, or a time in RFC 3339.
+fn moment(text: str, now_ns: u64) -> u64 fails { Refused } {
+    let bad = "cannot read the time \"$text\": use an age such as 30s, 15m, 2h or 7d, or a time such as 2026-12-31T10:00:00Z"
+    if text == "now" { return now_ns }
+    if text.len() >= 2 && text.len() <= 12 {
+        let unit: u64 = match text.byte(text.len() - 1) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86_400, _ => 0 }
+        if unit > 0 {
+            let digits = text[..text.len() - 1].clone()
+            let n = std.num.parse_u64(digits) catch { _ => fail Refused { reason: bad } }
+            return now_ns.saturating_sub(n.saturating_mul(unit).saturating_mul(1_000_000_000))
+        }
+    }
+    let at = std.time.parse_rfc3339(text) catch { _ => fail Refused { reason: bad } }
+    std.num.max(at.ns, 0).to_u64()
+}
+
+/// The time from `since` to `until`. Without `until` it has no end, since the clocks of other
+/// programs may be ahead of ours.
+fn window(since: Option<str>, until: Option<str>, usual_ns: u64, now_ns: u64) -> lens.store.Window fails { Refused } {
+    let until_ns = if until is .Some(text) { moment(text, now_ns)? } else { std.u64.MAX }
+    let since_ns = if since is .Some(text) { moment(text, now_ns)? } else { std.num.min(until_ns, now_ns).saturating_sub(usual_ns) }
+    if since_ns > until_ns { fail Refused { reason: "the start of the time range is after its end" } }
+    lens.store.Window { since_ns, until_ns }
+}
+
+fn put_window(mut out: str, w: lens.store.Window, now_ns: u64) {
+    out.push("\"since\":")
+    lens.store.put_time(mut out, w.since_ns)
+    out.push(",\"until\":")
+    lens.store.put_time(mut out, std.num.min(w.until_ns, now_ns))
+}
+
+/// Appends a duration in milliseconds, to the microsecond.
+fn put_ms(mut out: str, ns: u64) {
+    let us = ns / 1000
+    if us % 1000 == 0 { std.text.push_u64(mut out, us / 1000) } else { std.text.push_f64_shortest(mut out, us.to_f64() / 1000.0) }
+}
+
+fn trace_id(text: str) -> lens.core.TraceId fails { Refused } {
+    let .Some(id) = lens.core.TraceId.from_hex(text.trim()) else { fail Refused { reason: "a trace ID is 32 hex digits; search_traces lists them" } }
+    if id.is_none() { fail Refused { reason: "an all-zero trace ID stands for no trace" } }
+    id
+}
+
+fn floor_of(name: Option<str>, usual: u8) -> u8 fails { Refused } {
+    let .Some(text) = name else { return usual }
+    let .Some(n) = lens.core.severity_from_name(text) else { fail Refused { reason: "\"$text\" is not a severity: use trace, debug, info, warn, error or fatal" } }
+    (n - 1) / 4 * 4 + 1
+}
+
+/// `text` in quotes, as the search language reads it.
+fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+fn same_service(wanted: Option<str>, service: str) -> bool { if wanted is .Some(name) { std.text.eq_fold(name, service) } else { true } }

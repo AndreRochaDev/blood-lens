@@ -14,7 +14,10 @@ struct LogsQuery { q: Option<str>, before: Option<u64>, after: Option<u64>, limi
 @derive(http.Query)
 struct TracesQuery { service: Option<str>, name: Option<str>, errors: Option<bool>, min_ms: Option<u64>, since_ms: Option<u64>, until_ms: Option<u64>, limit: Option<u64> }
 
-/// How long one histogram may count.
+@derive(http.Query)
+struct MetricsQuery { service: Option<str>, name: Option<str>, since_ms: Option<u64>, until_ms: Option<u64> }
+
+/// How long one histogram may count, and how long one page of metrics may be read.
 const COUNT_NS: u64 = 1_000_000_000
 
 fn json_answer(status: u16, move text: str) -> http.Response { http.Response.text(status, move text).with_content_type("application/json") }
@@ -40,7 +43,7 @@ fn end_ns(ms: Option<u64>) -> u64 { if ms is .Some(n) { ms_to_ns(n).saturating_a
 /// Marks a place in the log. `run` tells two runs apart, whose IDs both start at 1.
 fn cursor(run: str, id: u64) -> str { "$run-$id" }
 
-fn list_logs(mut r: lens.store.Reader, run: str, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+fn list_logs(mut r: lens.store.Reader, run: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
     let a = http.parse_query<LogsQuery>(query_text(req)) catch { e => fail bad_query(e) }
     // Read before the search, so that a stream from here on neither skips nor repeats a log.
     let newest = r.newest_id()?
@@ -102,6 +105,20 @@ fn one_trace(mut r: lens.store.Reader, req: http.Request) -> http.Response needs
     json_answer(200, move out)
 }
 
+/// All metrics with a small line each, or one with everything about it.
+fn metrics(mut r: lens.store.Reader, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let a = http.parse_query<MetricsQuery>(query_text(req)) catch { e => fail bad_query(e) }
+    let one = req.route_id == ONE_METRIC
+    let q = lens.store.MetricQuery { service: a.service.clone(), name: a.name ?? "", since_ns: ms_to_ns(a.since_ms ?? 0), until_ns: end_ns(a.until_ms), steps: if one { 120 } else { 60 } }
+    let out = ""
+    if one {
+        if a.service is .None || q.name == "" { fail Refused { status: 400, reason: "name the metric and its service" } }
+        let .Some(found) = r.metric(q, COUNT_NS)? else { fail Refused { status: 404, reason: "this metric has no values in this time" } }
+        found.put_json(mut out)
+    } else { r.metrics(q, COUNT_NS)?.put_json(mut out) }
+    json_answer(200, move out)
+}
+
 fn list_services(mut r: lens.store.Reader) -> http.Response needs { std.sys.Fs } fails { lens.store.StoreError } {
     let out = ""
     lens.store.put_services_json(mut out, r.services()?)
@@ -109,6 +126,11 @@ fn list_services(mut r: lens.store.Reader) -> http.Response needs { std.sys.Fs }
 }
 
 /// Runs on a worker task, since a search can take a second.
+fn save_session(mut r: lens.store.Reader) -> http.Response needs { std.sys.Fs } fails { Refused } {
+    let file = r.snapshot() catch { lens.store.StoreError { reason } => fail Refused { status: 503, reason } }
+    http.Response.bytes(200, move file).with_content_type("application/vnd.sqlite3")
+}
+
 fn answer(path: str, run: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     try {
         let r = lens.store.Reader.open(path)?
@@ -119,6 +141,8 @@ fn answer(path: str, run: str, req: http.Request) -> http.Response needs { std.s
             HISTOGRAM => histogram(mut r, req)?
             TRACES => list_traces(mut r, req)?
             ONE_TRACE => one_trace(mut r, req)?
+            METRICS | ONE_METRIC => metrics(mut r, req)?
+            SNAPSHOT => save_session(mut r)?
             _ => list_services(mut r)?
         }
     } catch {

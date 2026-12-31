@@ -56,7 +56,7 @@ class TracesPane {
       this.failed.forEach((b, i) => b.setAttribute("aria-pressed", STATUS.test(q) === !!i));
       this.empty.hidden = data.length > 0;
       this.empty.replaceChildren(el("h2", { textContent: q || range ? "No traces match" : "No traces yet" }),
-        q || range ? "" : `Programs that send OpenTelemetry traces to ${info.receiver} appear here.`);
+        q || range || info.saved ? "" : `Programs that send OpenTelemetry traces to ${info.receiver} appear here.`);
     } catch (e) {
       if (e.name === "AbortError") return;
       this.problem.textContent = why(e);

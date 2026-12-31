@@ -124,7 +124,7 @@ fn watched(w: Watch, now_ms: u64) -> bool { w.view || (if w.page_ms is .Some(at)
 /// The program we collect from got the same Ctrl-C, and its last words are worth waiting for. A
 /// second signal, or too long a wait, ends everything. A run that somebody watches does not end
 /// with its command, since they want to see why it ended.
-fn next_step(mut w: Watch, asked: bool, source_ended: bool, now_ms: u64) -> http.TickAction {
+priv fn next_step(mut w: Watch, asked: bool, source_ended: bool, now_ms: u64) -> http.TickAction {
     if w.wrapped && source_ended && !watched(w, now_ms) { return .Stop }
     if w.asked_ms is .Some(at) {
         let grace = if w.wrapped { WRAP_GRACE_MS } else { PIPE_GRACE_MS }
@@ -157,12 +157,14 @@ fn Link.new() -> Link {
 
 fn Link.ask(l: Link, pass: i32) { l.pass.store(pass, .Relaxed); let _ = l.asked.fetch_add(1, .Release) }
 
-/// Collecting goes on without the page if its server fails.
-fn serve_page(listener: std.os.Fd, r: Run, link: Link) needs { lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
-    lens.web.serve(listener, r.path, "http://127.0.0.1:${r.args.port}", link.web) catch {
+/// Everything else goes on without the page if its server fails.
+fn serve_page(listener: std.os.Fd, path: str, from: lens.web.From, link: lens.web.Link) needs { lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    lens.web.serve(listener, path, from, link) catch {
         std.sys.IoError { kind, .. } => lens.ingest.Live.say("the page has failed: ${std.text.show(kind)}")
         std.os.Errno { code } => lens.ingest.Live.say("the page cannot start: error $code")
         http.WorkerLimitExceeded { limit, .. } => lens.ingest.Live.say("the page cannot start: this machine allows only $limit threads for searches")
+        mcp.Error { message, .. } => lens.ingest.Live.say("the page cannot start: $message")
+        mcp.http.Error { message, .. } => lens.ingest.Live.say("the page cannot start: $message")
         e => lens.ingest.Live.say("the page cannot start: ${std.text.show(e)}")
     }
 }
@@ -188,7 +190,7 @@ fn receive(r: Run, listener: std.os.Fd, grpc: Option<std.os.Fd>, ui: Option<std.
         }
         scope {
             // The database exists from here on.
-            let page = fork { if ui is .Some(fd) { serve_page(fd, r, link) } }
+            let page = fork { if ui is .Some(fd) { serve_page(fd, r.path, .Receiver { address: "http://127.0.0.1:${r.args.port}" }, link.web) } }
             defer { link.web.stop.store(true, .Release); std.tasks.Task.join_ok(move page) }
             let writer = fork { lens.ingest.run_writer() }
             defer { lens.ingest.Intake.close(); std.tasks.Task.join_ok(move writer) }

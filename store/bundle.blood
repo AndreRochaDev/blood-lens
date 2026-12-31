@@ -1,0 +1,39 @@
+/// Takes one trace out of the store in the form it came in, to send it again elsewhere.
+namespace lens.store
+
+/// The most logs of a trace that are taken along.
+const BUNDLE_LOGS: u64 = 10_000
+
+/// The group of `resource`, which is added if there is none yet.
+fn group_of(mut db: bsqlite.Database, mut batch: lens.core.Batch, mut places: Vec<i64>, resource: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..places.len() { if places[i] == resource { return i } }
+    let r = db.query_params("SELECT service, instance, environment, attributes FROM resources WHERE id=?1", [bsqlite.OwnedVal.Int(resource)])?
+    batch.groups.push(lens.core.Group { resource: lens.core.Resource { service: text_at(r, 0, 0), instance: text_at(r, 0, 1), environment: text_at(r, 0, 2), attributes: if r.is_empty() { "{}" } else { text_at(r, 0, 3) } } })
+    places.push(resource)
+    places.len() - 1
+}
+
+fn read_bundle(mut db: bsqlite.Database, id: lens.core.TraceId) -> lens.core.Batch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let batch = lens.core.Batch {}
+    let places: Vec<i64> = []
+    let most = MAX_SPANS
+    let spans = read_page(mut db, "SELECT $SPAN_COLUMNS FROM spans WHERE trace_id=?1 ORDER BY start_ns", [trace_val(id)], mut most)?
+    for i in 0..spans.len() {
+        let g = group_of(mut db, mut batch, mut places, int_at(spans, i, 0))?
+        batch.groups[g].spans.push(span_row(id, spans, i))
+    }
+    let services = Services { names: [] }
+    let size = BUNDLE_LOGS
+    let logs = read_page(mut db, "SELECT $LOG_COLUMNS FROM logs WHERE trace_id=?1 ORDER BY id", [trace_val(id)], mut size)?
+    for i in 0..logs.len() {
+        let g = group_of(mut db, mut batch, mut places, int_at(logs, i, 1))?
+        let Row { log, .. } = log_row(services, logs, i)
+        batch.groups[g].logs.push(move log)
+    }
+    batch
+}
+
+/// The spans and logs of a trace, by resource. Empty when it is unknown.
+pub fn Reader.bundle(mut r: Reader, id: lens.core.TraceId) -> lens.core.Batch needs { std.sys.Fs } fails { StoreError } {
+    read_bundle(mut r.db, id) catch { e => fail broken(e) }
+}

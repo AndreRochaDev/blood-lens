@@ -1,62 +1,214 @@
-/// Counts the data points of a metrics export. Metrics are not stored yet, and an exporter must be
-/// told how many points were dropped.
+/// Decodes the metrics of OTLP export requests, in Protobuf and in JSON.
 namespace lens.core
 
-/// The points of one metric: gauge (5), sum (7), histogram (9), exponential histogram (10) or
-/// summary (11), each holding its points in field 1.
-fn points_in(metric: proto.Reader, data: [u8]) -> u64 fails { proto.Error } {
-    let r = metric
-    let count: u64 = 0
+/// The four forms a point can have.
+@derive(Copy, Eq)
+enum Shape { Number, Explicit, Exponential, Summary }
+
+/// Measurements kept per point as examples.
+const MAX_EXEMPLARS: u64 = 16
+
+/// The time is a string because JavaScript cannot hold 64-bit integers.
+fn push_exemplar(mut out: std.bytes.Bytes, mut kept: u64, trace: TraceId, span: SpanId, time_ns: u64, value: f64) {
+    // Without a trace there is nothing to open.
+    if trace.is_none() || kept >= MAX_EXEMPLARS || !value.is_finite() { return }
+    kept += 1
+    next_item(mut out)
+    out.push_str("{\"trace_id\":\"${trace.to_hex()}\",\"span_id\":\"${span.to_hex()}\",\"time_ns\":\"$time_ns\",\"value\":")
+    put_double(value, mut out)
+    out.push_byte('}')
+}
+
+/// Applies the rules every point shares. `.None` when it holds no number that can be shown.
+fn settle_point(move p: Point, flags: u32, d: Decoding) -> Option<Point> {
+    // The first flag marks a series that has ended.
+    if flags & 1 == 1 || !p.value.is_finite() { return .None }
+    if p.time_ns == 0 { p.time_ns = d.received_ns }
+    if p.low is .Some(v) { if !v.is_finite() { p.low = .None } }
+    if p.high is .Some(v) { if !v.is_finite() { p.high = .None } }
+    .Some(move p)
+}
+
+// --- Protobuf ---
+
+fn read_exemplar(message: proto.Reader, data: [u8], mut out: std.bytes.Bytes, mut kept: u64) fails { proto.Error } {
+    let r = message
+    let (trace, span, time, value, valid) = (TraceId {}, SpanId {}, 0u64, 0.0f64, true)
     while r.next(data)? is .Some(f) {
-        if !(f.number() is 5 | 7 | 9 | 10 | 11) { continue }
-        let points = r.child(data, f)?
-        while points.next(data)? is .Some(p) { if p.number() == 1 { count += 1 } }
-    }
-    count
-}
-
-fn count_points(data: [u8], d: Decoding) -> u64 fails { proto.Error } {
-    let count: u64 = 0
-    let top = proto.Reader.new(data, options(d))?
-    while top.next(data)? is .Some(outer) {
-        if outer.number() != 1 { continue }
-        let group = top.child(data, outer)?
-        while group.next(data)? is .Some(f) {
-            if f.number() != 2 { continue }
-            let scope = group.child(data, f)?
-            while scope.next(data)? is .Some(m) { if m.number() == 2 { count += points_in(scope.child(data, m)?, data)? } }
+        match f.number() {
+            2 => time = r.fixed64(data, f)?
+            3 => value = r.double(data, f)?
+            4 => span = span_id(r.bytes_view(data, f)?, mut valid)
+            5 => trace = trace_id(r.bytes_view(data, f)?, mut valid)
+            6 => value = r.sfixed64(data, f)?.to_f64()
+            _ => ()
         }
     }
-    count
+    if valid { push_exemplar(mut out, mut kept, trace, span, time, value) }
 }
 
-/// Counts the points of an `ExportMetricsServiceRequest`.
-pub fn count_metric_points(data: [u8], d: Decoding) -> u64 fails { BadPayload } {
-    count_points(data, d) catch { proto.Error { at, fault } => fail BadPayload { at, reason: "invalid Protobuf: $fault" } }
+fn read_side(message: proto.Reader, data: [u8]) -> Side fails { proto.Error } {
+    let r = message
+    let side = Side {}
+    while r.next(data)? is .Some(f) {
+        match f.number() { 1 => side.offset = r.sint32(data, f)?, 2 => r.read_repeated_uint64(data, f, mut side.counts)?, _ => () }
+    }
+    side
 }
 
-/// Counts the points of an `ExportMetricsServiceRequest` in OTLP/JSON.
-pub fn count_metric_points_json(data: [u8]) -> u64 fails { BadPayload } {
-    let doc = std.json.Doc.parse_bytes(data) catch { e => fail BadPayload { at: e.offset(), reason: "invalid JSON: ${e.format()}" } }
-    let count: u64 = 0
-    let .Some(groups) = array_in(doc.root(), "resourceMetrics")? else { return 0 }
-    let each_group = groups.elems()
-    while each_group.next(groups) is .Some(g) {
-        let .Some(scopes) = array_in(g, "scopeMetrics")? else { continue }
-        let each_scope = scopes.elems()
-        while each_scope.next(scopes) is .Some(s) {
-            let .Some(metrics) = array_in(s, "metrics")? else { continue }
-            let each = metrics.elems()
-            while each.next(metrics) is .Some(m) {
-                for kind in ["gauge", "sum", "histogram", "exponentialHistogram", "summary"] {
-                    let .Some(body) = m.get(kind) else { continue }
-                    if array_in(body, "dataPoints")? is .Some(points) {
-                        let each_point = points.elems()
-                        while each_point.next(points) is .Some(_) { count += 1 }
-                    }
-                }
-            }
+fn read_point(rx: Redactor, message: proto.Reader, data: [u8], shape: Shape, d: Decoding) -> Option<Point> fails { proto.Error } {
+    let r = message
+    let p = Point { time_ns: 0 }
+    let flags: u32 = 0
+    let w = AttrWriter.new()
+    let (exemplars, kept) = (std.bytes.Bytes.new(), 0u64)
+    let bounds: Vec<f64> = []
+    let counts: Vec<u64> = []
+    let (scale, zeros, zero_width, below, above) = (0i32, 0u64, 0.0f64, Side {}, Side {})
+    while r.next(data)? is .Some(f) {
+        match (shape, f.number()) {
+            (_, 2) => p.start_ns = r.fixed64(data, f)?
+            (_, 3) => p.time_ns = r.fixed64(data, f)?
+            (.Number | .Summary, 7) | (.Explicit, 9) | (.Exponential, 1) => put_pair(rx, mut w, r.child(data, f)?, data)?
+            (.Number | .Summary, 8) | (.Explicit | .Exponential, 10) => flags = r.uint32(data, f)?
+            (.Number, 5) | (.Explicit, 8) | (.Exponential, 11) => read_exemplar(r.child(data, f)?, data, mut exemplars, mut kept)?
+            (.Number, 4) => p.value = r.double(data, f)?
+            (.Number, 6) => p.value = r.sfixed64(data, f)?.to_f64()
+            (.Explicit | .Exponential | .Summary, 4) => p.count = r.fixed64(data, f)?
+            (.Explicit | .Exponential | .Summary, 5) => p.value = r.double(data, f)?
+            (.Explicit, 6) => r.read_repeated_fixed64(data, f, mut counts)?
+            (.Explicit, 7) => r.read_repeated_double(data, f, mut bounds)?
+            (.Exponential, 6) => scale = r.sint32(data, f)?
+            (.Exponential, 7) => zeros = r.fixed64(data, f)?
+            (.Exponential, 8) => above = read_side(r.child(data, f)?, data)?
+            (.Exponential, 9) => below = read_side(r.child(data, f)?, data)?
+            (.Exponential, 14) => zero_width = r.double(data, f)?
+            (.Explicit, 11) | (.Exponential, 12) => p.low = .Some(r.double(data, f)?)
+            (.Explicit, 12) | (.Exponential, 13) => p.high = .Some(r.double(data, f)?)
+            _ => ()
         }
     }
-    count
+    p.attributes = AttrWriter.finish(move w)
+    p.exemplars = finish_items(move exemplars)
+    p.buckets = if shape == .Exponential { from_exponential(scale, below, zeros, zero_width, above) } else { Buckets.checked(move bounds, move counts) }
+    settle_point(move p, flags, d)
 }
+
+/// The points of one metric. They come with what their numbers mean.
+fn read_points(rx: Redactor, message: proto.Reader, data: [u8], shape: Shape, d: Decoding, mut m: Metric) fails { proto.Error } {
+    let r = message
+    let monotonic = false
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => if move read_point(rx, r.child(data, f)?, data, shape, d)? is .Some(p) { m.points.push(move p) }
+            2 => m.delta = r.enum_i32(data, f)? == 1
+            3 => monotonic = r.bool(data, f)?
+            _ => ()
+        }
+    }
+    if m.kind == .Total && monotonic { m.kind = .Counter }
+}
+
+fn read_metric(rx: Redactor, message: proto.Reader, data: [u8], scope: str, d: Decoding) -> Metric fails { proto.Error } {
+    let r = message
+    let m = Metric { name: "", scope: scope.clone() }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => m.name = rx.clean(r.bytes_view(data, f)?)
+            2 => m.description = rx.clean(r.bytes_view(data, f)?)
+            3 => m.unit = rx.clean(r.bytes_view(data, f)?)
+            5 => { m.kind = .Gauge; read_points(rx, r.child(data, f)?, data, .Number, d, mut m)? }
+            7 => { m.kind = .Total; read_points(rx, r.child(data, f)?, data, .Number, d, mut m)? }
+            9 => { m.kind = .Histogram; read_points(rx, r.child(data, f)?, data, .Explicit, d, mut m)? }
+            10 => { m.kind = .Histogram; read_points(rx, r.child(data, f)?, data, .Exponential, d, mut m)? }
+            11 => { m.kind = .Summary; read_points(rx, r.child(data, f)?, data, .Summary, d, mut m)? }
+            _ => ()
+        }
+    }
+    m
+}
+
+/// A metric nobody can name cannot be found again.
+fn take_metric(mut batch: Batch, mut group: Group, move m: Metric) {
+    if m.name == "" { batch.rejected += m.points.len() } else if !m.points.is_empty() { group.metrics.push(move m) }
+}
+
+/// Decodes an `ExportMetricsServiceRequest`.
+pub fn decode_metrics(rx: Redactor, data: [u8], d: Decoding) -> Batch fails { BadPayload } {
+    read_groups(rx, data, d, .Metrics) catch { proto.Error { at, fault } => fail BadPayload { at, reason: "invalid Protobuf: $fault" } }
+}
+
+// --- JSON ---
+
+fn double_of(n: std.json.DocNode, name: str) -> f64 { if n.get(name) is .Some(v) { double_value(v) } else { 0.0 } }
+
+fn maybe_double(n: std.json.DocNode, name: str) -> Option<f64> { if n.get(name) is .Some(v) { .Some(double_value(v)) } else { .None } }
+
+fn number_of(n: std.json.DocNode) -> f64 { if n.get("asInt") is .Some(v) { signed_value(v).to_f64() } else { double_of(n, "asDouble") } }
+
+fn unsigned_list(n: std.json.DocNode, name: str) -> Vec<u64> fails { BadPayload } {
+    let out: Vec<u64> = []
+    let .Some(list) = array_in(n, name)? else { return out }
+    let items = list.elems()
+    while items.next(list) is .Some(v) { out.push(if v.as_str() is .Some(text) { std.num.parse_u64(text) ?? 0 } else { v.as_u64() ?? 0 }) }
+    out
+}
+
+fn double_list(n: std.json.DocNode, name: str) -> Vec<f64> fails { BadPayload } {
+    let out: Vec<f64> = []
+    let .Some(list) = array_in(n, name)? else { return out }
+    let items = list.elems()
+    while items.next(list) is .Some(v) { out.push(double_value(v)) }
+    out
+}
+
+fn small_int(n: std.json.DocNode, name: str) -> i32 {
+    if n.get(name) is .Some(v) { std.num.clamp(signed_value(v), -2_147_483_648, 2_147_483_647).to_i32() } else { 0 }
+}
+
+fn side_of(n: std.json.DocNode, name: str) -> Side fails { BadPayload } {
+    let .Some(side) = n.get(name) else { return Side {} }
+    Side { offset: small_int(side, "offset"), counts: unsigned_list(side, "bucketCounts")? }
+}
+
+fn point_of(rx: Redactor, n: std.json.DocNode, shape: Shape, d: Decoding) -> Option<Point> fails { BadPayload } {
+    let (exemplars, kept) = (std.bytes.Bytes.new(), 0u64)
+    if array_in(n, "exemplars")? is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(e) {
+            let valid = true
+            let (trace, span) = (trace_of(e, mut valid), span_of(e, "spanId", mut valid))
+            if valid { push_exemplar(mut exemplars, mut kept, trace, span, unsigned_of(e, "timeUnixNano"), number_of(e)) }
+        }
+    }
+    let p = Point {
+        time_ns: unsigned_of(n, "timeUnixNano"), start_ns: unsigned_of(n, "startTimeUnixNano"), attributes: attributes_of(rx, n)
+        value: if shape == .Number { number_of(n) } else { double_of(n, "sum") }
+        low: maybe_double(n, "min"), high: maybe_double(n, "max")
+        count: unsigned_of(n, "count"), exemplars: finish_items(move exemplars)
+        buckets: match shape {
+            .Explicit => Buckets.checked(double_list(n, "explicitBounds")?, unsigned_list(n, "bucketCounts")?)
+            .Exponential => from_exponential(small_int(n, "scale"), side_of(n, "negative")?, unsigned_of(n, "zeroCount"), double_of(n, "zeroThreshold"), side_of(n, "positive")?)
+            _ => Buckets {}
+        }
+    }
+    settle_point(move p, unsigned_of(n, "flags").to_u32(), d)
+}
+
+fn metric_of(rx: Redactor, n: std.json.DocNode, scope: str, d: Decoding) -> Metric fails { BadPayload } {
+    let m = Metric { name: rx.clean(text_of(n, "name")), scope: scope.clone(), unit: rx.clean(text_of(n, "unit")), description: rx.clean(text_of(n, "description")) }
+    let kinds: [(str, MetricKind, Shape)] = [("gauge", .Gauge, .Number), ("sum", .Total, .Number), ("histogram", .Histogram, .Explicit), ("exponentialHistogram", .Histogram, .Exponential), ("summary", .Summary, .Summary)]
+    for (name, kind, shape) in kinds {
+        let .Some(body) = n.get(name) else { continue }
+        m.kind = kind
+        if body.get("aggregationTemporality") is .Some(v) { m.delta = signed_value(v) == 1 }
+        if kind == .Total { if body.get("isMonotonic") is .Some(v) { if v.as_bool() ?? false { m.kind = .Counter } } }
+        let .Some(points) = array_in(body, "dataPoints")? else { continue }
+        let items = points.elems()
+        while items.next(points) is .Some(p) { if move point_of(rx, p, shape, d)? is .Some(point) { m.points.push(move point) } }
+    }
+    m
+}
+
+/// Decodes an `ExportMetricsServiceRequest` in OTLP/JSON.
+pub fn decode_metrics_json(rx: Redactor, data: [u8], d: Decoding) -> Batch fails { BadPayload } { read_request(rx, data, d, .Metrics)? }

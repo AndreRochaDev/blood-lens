@@ -1,0 +1,66 @@
+namespace lens.core
+
+fn some_word(mut t: std.Tape) -> str { ["", "a", "é\n\"", "x y", "\\", "\u{1}", "价格"][t.pick(7)].clone() }
+
+fn some_attributes(mut t: std.Tape) -> str {
+    let w = AttrWriter.new()
+    for key in ["a", "b.c", "日", "z"] {
+        let mark = w.enter(Redactor.off(), key)
+        match t.pick(7) {
+            0 => w.text(Redactor.off(), some_word(mut t))
+            1 => w.int(t.pick(1000).to_i64() - 500)
+            2 => w.double(t.pick(9).to_f64() + 0.25)
+            3 => w.bool(t.bool())
+            4 => w.null()
+            5 => w.json("[1,\"x\",{\"k\":[true,null,0.5]}]")
+            _ => ()
+        }
+        w.leave(mark)
+    }
+    AttrWriter.finish(move w)
+}
+
+fn some_list(mut t: std.Tape, put: (mut std.Tape, mut std.bytes.Bytes) -> ()) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..t.pick(3) { next_item(mut out); put(mut t, mut out) }
+    finish_items(move out)
+}
+
+test "telemetry written as OTLP/JSON reads back the same" (seed: u64, mut t: std.Tape) {
+    let rx = Redactor.off()
+    let batch = Batch {}
+    for n in 0..=t.pick(2) {
+        let group = Group { resource: Resource { service: "s$n", attributes: "{\"service.name\":\"s$n\",\"n\":$n}" } }
+        for _ in 0..t.pick(3) {
+            let body = some_word(mut t)
+            let severity = t.pick(25).to_u8()
+            let log = Log { time_ns: 1 + t.pick(99), observed_ns: 1 + t.pick(99), severity, severity_text: some_word(mut t), body, trace: TraceId { lo: t.pick(2) }, span: SpanId { value: t.pick(2) }, attributes: some_attributes(mut t) }
+            sign(mut log)
+            group.logs.push(move log)
+        }
+        for i in 0..t.pick(4) {
+            group.spans.push(Span {
+                trace: TraceId { hi: 7, lo: 1 }, span: SpanId { value: i + 1 }, parent: SpanId { value: t.pick(2) }, scope: some_word(mut t), name: some_word(mut t), kind: t.pick(6).to_u8()
+                start_ns: t.pick(99), end_ns: t.pick(99), status: Status.from_code(t.pick(3).to_i64()), status_message: some_word(mut t), flags: t.pick(3).to_u32(), attributes: some_attributes(mut t)
+                events: some_list(mut t) { mut t, mut out => push_event(rx, t.pick(9), some_word(mut t), some_attributes(mut t), mut out) }
+                links: some_list(mut t) { mut t, mut out => push_link(TraceId { lo: 1 + t.pick(9) }, SpanId { value: 1 + t.pick(9) }, some_attributes(mut t), mut out) }
+            })
+        }
+        batch.groups.push(move group)
+    }
+    let logs = decode_logs_json(rx, batch.logs_to_otlp_json()?, AT)?
+    let spans = decode_traces_json(rx, batch.spans_to_otlp_json()?, AT)?
+    assert logs.rejected == 0 && spans.rejected == 0
+    let (l, s): (u64, u64) = (0, 0)
+    for g in batch.groups {
+        if !g.logs.is_empty() { assert logs.groups[l] == Group { resource: g.resource.clone(), logs: g.logs.clone() }; l += 1 }
+        if !g.spans.is_empty() { assert spans.groups[s] == Group { resource: g.resource.clone(), spans: g.spans.clone() }; s += 1 }
+    }
+    assert logs.groups.len() == l && spans.groups.len() == s
+}
+
+test "a piped log is written with the name of its service" {
+    let b = Batch { groups: [Group { resource: Resource { service: "job" }, logs: [Log { time_ns: 5, observed_ns: 6, body: "hi" }] }] }
+    assert b.logs_to_otlp_json()? == "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"job\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"5\",\"observedTimeUnixNano\":\"6\",\"severityNumber\":0,\"body\":{\"stringValue\":\"hi\"},\"attributes\":[]}]}]}]}"
+    assert b.spans_to_otlp_json()? == "{\"resourceSpans\":[]}"
+}

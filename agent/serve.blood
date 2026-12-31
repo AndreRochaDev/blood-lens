@@ -1,0 +1,84 @@
+/// Answers calls from the database at `path`, opened for each call and never written.
+namespace lens.agent
+
+fn decoded<T: std.Json>(raw: str) -> T fails { Refused } {
+    std.json.decode<T>(if raw.trim().is_empty() { "{}" } else { raw }) catch { e => fail Refused { reason: "cannot read the arguments: ${e.format()}" } }
+}
+
+fn answer(path: str, name: str, raw: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refused, lens.store.StoreError } {
+    let asked = Asked.now()
+    if !(std.sys.Fs.exists(path) ?? false) { fail Refused { reason: "blood-lens is not running, so there is nothing to look at yet. Ask the person to start it, for example with: my-app 2>&1 | blood-lens --service my-app\nIf it does run, its database is not at $path: name the file with `blood-lens mcp --db FILE`." } }
+    // Secrets are normally gone before they are stored, but not after `--no-redact`. What goes to an
+    // agent often leaves this machine, so it is cleaned in any case.
+    let rx = lens.core.Redactor.new([]) catch { e => fail lens.store.StoreError { reason: "the redactor cannot start: ${std.text.show(e)}" } }
+    let r = lens.store.Reader.open(path)?
+    defer lens.store.Reader.close(move r)
+    let text = match name {
+        "list_services" => list_services(mut r, asked, decoded<ServicesArgs>(raw)?)?
+        "tail_errors" => tail_errors(mut r, rx, asked, decoded<ErrorsArgs>(raw)?)?
+        "query_logs" => query_logs(mut r, rx, asked, decoded<LogsArgs>(raw)?)?
+        "search_traces" => search_traces(mut r, asked, decoded<TracesArgs>(raw)?)?
+        "get_trace_waterfall" => get_trace_waterfall(mut r, rx, decoded<WaterfallArgs>(raw)?)?
+        "diff_runs" => diff_runs(mut r, rx, asked, decoded<DiffArgs>(raw)?)?
+        "export_repro_bundle" => export_repro_bundle(mut r, rx, decoded<BundleArgs>(raw)?)?
+        _ => fail Refused { reason: "there is no tool $name" }
+    }
+    rx.clean_json(text) catch { e => fail damaged(e) }
+}
+
+/// Runs one tool. What goes wrong is part of the result, so that the agent can read it.
+pub fn call(path: str, name: str, raw: str) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    try {
+        let text = answer(path, name, raw)?
+        let value = mcp.JsonValue.parse(text)?
+        mcp.Tool.Result { content: [.Text(text)], structured: .Some(value) }
+    } catch {
+        Refused { reason } => mcp.Tool.Result.error(reason)
+        lens.store.StoreError { reason } => mcp.Tool.Result.error("cannot read the telemetry: $reason")
+        mcp.Error { message, .. } => mcp.Tool.Result.error("the answer is not valid JSON: $message")
+    }
+}
+
+/// Reads one resource, or `.None` when there is none at `uri`.
+pub fn read_resource(path: str, uri: str) -> Option<mcp.Resource.Contents> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let tool = match uri {
+        "telemetry://guide" => return .Some(.Text { uri: uri.clone(), mime_type: .Some("text/markdown"), text: GUIDE.clone() })
+        "telemetry://status" => "list_services"
+        "telemetry://recent-errors" => "tail_errors"
+        _ => return .None
+    }
+    let text = answer(path, tool, "") catch {
+        Refused { reason } => "{\"error\":${std.json.encode(reason)}}"
+        lens.store.StoreError { reason } => "{\"error\":${std.json.encode(reason)}}"
+    }
+    .Some(.Text { uri: uri.clone(), mime_type: .Some("application/json"), text })
+}
+
+pub fn no_resource(uri: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(mcp.ERROR_RESOURCE_NOT_FOUND, "there is no resource $uri") }
+
+/// Why the server on standard input ended early.
+@derive(Eq, Show)
+pub struct Failed { pub reason: str }
+
+fn serve_session(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    let session = mcp.Session.new(session_config(), catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(c) => { let _ = session.reply_tool(c.id, call(path, c.name, c.arguments_raw)) }
+            .ReadResource(read) => match read_resource(path, read.uri) {
+                .Some(found) => { let _ = session.reply_resource_contents(read.id, [move found])? }
+                .None => { let _ = session.reply_error(read.id, no_resource(read.uri)) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Serves MCP on standard input and output until the agent closes them.
+pub fn serve_stdio(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    serve_session(path) catch {
+        mcp.Error { message, .. } => fail Failed { reason: message }
+        mcp.stdio.Error { message, .. } => fail Failed { reason: message }
+    }
+}

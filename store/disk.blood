@@ -10,7 +10,7 @@
 namespace lens.store
 
 /// Stored in `PRAGMA user_version`. Raise it when `SCHEMA` changes.
-const SCHEMA_VERSION: i64 = 1
+const SCHEMA_VERSION: i64 = 2
 
 const SCHEMA: str = """
 CREATE TABLE resources(id INTEGER PRIMARY KEY, fingerprint INTEGER NOT NULL UNIQUE, service TEXT NOT NULL, instance TEXT NOT NULL, environment TEXT NOT NULL, attributes TEXT NOT NULL, logs INTEGER NOT NULL DEFAULT 0, error_logs INTEGER NOT NULL DEFAULT 0, spans INTEGER NOT NULL DEFAULT 0, error_spans INTEGER NOT NULL DEFAULT 0, last_ns INTEGER NOT NULL DEFAULT 0);
@@ -22,6 +22,13 @@ CREATE TABLE spans(trace_id BLOB NOT NULL, span_id BLOB NOT NULL, parent_id BLOB
 CREATE INDEX spans_start ON spans(start_ns);
 CREATE TABLE traces(trace_id BLOB PRIMARY KEY, root_name TEXT NOT NULL, resource_id INTEGER NOT NULL, has_root INTEGER NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, spans INTEGER NOT NULL, error_spans INTEGER NOT NULL, logs INTEGER NOT NULL, error_logs INTEGER NOT NULL);
 CREATE INDEX traces_start ON traces(start_ns);
+"""
+
+/// New in version 2. A series is one metric with one set of attributes.
+const METRICS_SCHEMA: str = """
+CREATE TABLE series(id INTEGER PRIMARY KEY, fingerprint INTEGER NOT NULL UNIQUE, resource_id INTEGER NOT NULL, name TEXT NOT NULL, scope TEXT NOT NULL, unit TEXT NOT NULL, description TEXT NOT NULL, kind INTEGER NOT NULL, delta INTEGER NOT NULL, attributes TEXT NOT NULL, last_point INTEGER NOT NULL DEFAULT 0, last_ns INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE points(id INTEGER PRIMARY KEY, series_id INTEGER NOT NULL, time_ns INTEGER NOT NULL, start_ns INTEGER NOT NULL, value REAL NOT NULL, count INTEGER NOT NULL, low REAL, high REAL, buckets TEXT NOT NULL, exemplars TEXT NOT NULL);
+CREATE UNIQUE INDEX points_series ON points(series_id, time_ns);
 """
 
 const INSERT_LOG: str = "INSERT INTO logs(id,time_ns,observed_ns,resource_id,severity,severity_text,body,trace_id,span_id,signature,attributes,source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"
@@ -53,6 +60,8 @@ pub linear struct Disk {
     priv next_id: u64
     /// Database IDs by `Resource.fingerprint`.
     priv resources: std.SecureMap<u64, i64>
+    /// Database IDs of the series seen lately, by their fingerprint.
+    priv series: std.SecureMap<u64, i64>
     /// Something failed, so the connection may be useless and `resources` may name rows that were
     /// rolled back.
     priv stale: bool = false
@@ -91,8 +100,12 @@ fn prepare_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails {
     let _ = db.exec("PRAGMA synchronous=NORMAL")?
     let version = first_int(db.query("PRAGMA user_version")?)
     if version == SCHEMA_VERSION { return true }
+    if version == 1 {
+        let _ = db.exec("BEGIN IMMEDIATE; $METRICS_SCHEMA PRAGMA user_version=$SCHEMA_VERSION; COMMIT")?
+        return true
+    }
     if version != 0 || first_int(db.query("SELECT count(*) FROM sqlite_schema")?) != 0 { return false }
-    let _ = db.exec("BEGIN IMMEDIATE; $SCHEMA PRAGMA user_version=$SCHEMA_VERSION; COMMIT")?
+    let _ = db.exec("BEGIN IMMEDIATE; $SCHEMA $METRICS_SCHEMA PRAGMA user_version=$SCHEMA_VERSION; COMMIT")?
     true
 }
 
@@ -106,7 +119,7 @@ fn load_state(mut db: bsqlite.Database, mut known: std.SecureMap<u64, i64>) -> u
 }
 
 fn Disk.start(move db: bsqlite.Database, path: str, key: std.crypto.SipKey) -> Disk needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
-    let known: std.SecureMap<u64, i64> = std.SecureMap.new() catch {
+    let (known, series): (std.SecureMap<u64, i64>, std.SecureMap<u64, i64>) = try { (std.SecureMap.new()?, std.SecureMap.new()?) } catch {
         std.sys.IoError { .. } => { bsqlite.Database.close(move db); fail StoreError { reason: "the system gave no random numbers" } }
     }
     // Zero stands for a file that is not ours: IDs start at 1.
@@ -117,7 +130,7 @@ fn Disk.start(move db: bsqlite.Database, path: str, key: std.crypto.SipKey) -> D
         bsqlite.Database.close(move db)
         fail StoreError { reason: "the file is not a blood-lens database of version $SCHEMA_VERSION" }
     }
-    Disk { db: move db, next_id, resources: move known, path: path.clone(), key }
+    Disk { db: move db, next_id, resources: move known, series: move series, path: path.clone(), key }
 }
 
 /// Telemetry is untrusted, so bsqlite must not hash it with its fixed default key.
@@ -311,6 +324,7 @@ fn write_totals(mut db: bsqlite.Database, batches: [lens.core.Batch], ids: [i64]
                 last = std.num.max(last, span.end_ns)
                 if span.status == .Error { error_spans += 1 }
             }
+            for m in group.metrics { for p in m.points { last = std.num.max(last, p.time_ns) } }
             let _ = db.exec_params("UPDATE resources SET logs=logs+?2, error_logs=error_logs+?3, spans=spans+?4, error_spans=error_spans+?5, last_ns=max(last_ns,?6) WHERE id=?1", [bsqlite.OwnedVal.Int(ids[g]), .Int(group.logs.len().to_i64()), .Int(error_logs), .Int(group.spans.len().to_i64()), .Int(error_spans), ns(last)])?
             g += 1
         }
@@ -329,6 +343,7 @@ fn Disk.recover(mut d: Disk) needs { std.sys.Fs } fails { StoreError } {
         bsqlite.Database.close(std.mem.replace(mut d.db, move fresh))
     }
     d.resources.clear()
+    d.series.clear()
     let ours = prepare_schema(mut d.db) catch { e => fail broken(e) }
     if !ours { fail StoreError { reason: "the file was replaced by another database" } }
     let next_id = load_state(mut d.db, mut d.resources) catch { e => fail broken(e) }
@@ -343,8 +358,9 @@ pub fn Disk.write(mut d: Disk, batches: [lens.core.Batch]) -> u64 needs { std.sy
     let first_id = d.next_id
     let count: u64 = 0
     let spans: u64 = 0
-    for batch in batches { for group in batch.groups { count += group.logs.len(); spans += group.spans.len() } }
-    if count + spans == 0 { return first_id }
+    let metrics: u64 = 0
+    for batch in batches { for group in batch.groups { count += group.logs.len(); spans += group.spans.len(); metrics += group.metrics.len() } }
+    if count + spans + metrics == 0 { return first_id }
     d.recover()?
     let done = try {
         let _ = d.db.exec("BEGIN IMMEDIATE")?
@@ -354,6 +370,7 @@ pub fn Disk.write(mut d: Disk, batches: [lens.core.Batch]) -> u64 needs { std.sy
         if count > 0 { write_logs(mut d.db, batches, ids, first_id, mut deltas)? }
         if spans > 0 { write_spans(mut d.db, batches, ids, mut deltas)? }
         write_traces(mut d.db, move deltas)?
+        if metrics > 0 { write_metrics(mut d.db, mut d.series, batches, ids)? }
         write_totals(mut d.db, batches, ids)?
         let _ = d.db.exec("COMMIT")?
     }

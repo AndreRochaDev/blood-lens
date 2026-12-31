@@ -1,0 +1,141 @@
+/// Shows one trace as a tree.
+namespace lens.agent
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WaterfallArgs { trace_id: str, max_depth: Option<u64>, errors_only: Option<bool>, include_logs: Option<bool> }
+
+/// Spans in one answer, and logs below each of them.
+const SHOWN_SPANS: u64 = 100
+const SHOWN_LOGS: u64 = 5
+const READ_LOGS: u64 = 1000
+
+/// A span by its position in the list it came from.
+@derive(Copy, Eq, Show)
+struct Place { at: u64, depth: u64 }
+
+/// Positions of spans by their ID.
+fn by_id(spans: [lens.store.SpanRow]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for i in 0..spans.len() { let _ = out.put(spans[i].span.span.value, i) }
+    out
+}
+
+/// Every span once, each followed by its children in the order given.
+fn tree_order(spans: [lens.store.SpanRow]) -> Vec<Place> {
+    let index = by_id(spans)
+    let children: Vec<Vec<u64>> = []
+    let starts: Vec<u64> = []
+    let seen: Vec<bool> = []
+    for _ in spans { children.push([]); seen.push(false) }
+    for i in 0..spans.len() {
+        if index.get_cloned(spans[i].span.parent.value) is .Some(parent) { children[parent].push(i) } else { starts.push(i) }
+    }
+    // Damaged spans can be their own ancestors. Such a loop has no first span, so start anywhere.
+    for i in 0..spans.len() { starts.push(i) }
+    let out: Vec<Place> = []
+    for start in starts {
+        let open: Vec<Place> = [Place { at: start, depth: 0 }]
+        while !open.is_empty() {
+            let p = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            if seen[p.at] { continue }
+            seen[p.at] = true
+            out.push(p)
+            let below = children[p.at].len()
+            for n in 0..below { open.push(Place { at: children[p.at][below - 1 - n], depth: p.depth + 1 }) }
+        }
+    }
+    out
+}
+
+/// Which spans lead to an error: those that failed or logged one, and all their ancestors.
+fn leading_to_errors(t: lens.store.Trace) -> Vec<bool> {
+    let index = by_id(t.spans)
+    let keep: Vec<bool> = []
+    for _ in t.spans { keep.push(false) }
+    let wrong: Vec<u64> = []
+    for i in 0..t.spans.len() { if t.spans[i].span.status == .Error { wrong.push(i) } }
+    for l in t.logs { if l.log.severity >= lens.core.ERROR { if index.get_cloned(l.log.span.value) is .Some(i) { wrong.push(i) } } }
+    for from in wrong {
+        let at = from
+        while !keep[at] {
+            keep[at] = true
+            if index.get_cloned(t.spans[at].span.parent.value) is .Some(parent) { at = parent }
+        }
+    }
+    keep
+}
+
+fn put_note(mut out: str, rx: lens.core.Redactor, row: lens.store.Row) {
+    let body = rx.clean(row.log.body)
+    out.push("{\"severity\":\"${lens.core.severity_name(row.log.severity)}\",\"body\":${std.json.encode(lens.store.prefix(body, MESSAGE_BYTES))}")
+    if body.len() > MESSAGE_BYTES { out.push(",\"body_bytes\":${body.len()}") }
+    out.push("}")
+}
+
+/// Appends the logs of `span`, or with `.None` those that belong to no span of the trace.
+fn put_notes(mut out: str, rx: lens.core.Redactor, t: lens.store.Trace, index: Map<u64, u64>, span: Option<u64>) {
+    let (shown, more): (u64, u64) = (0, 0)
+    for l in t.logs {
+        if index.get_cloned(l.log.span.value) != span { continue }
+        if shown == SHOWN_LOGS { more += 1; continue }
+        out.push(if shown == 0 { ",\"logs\":[" } else { "," })
+        put_note(mut out, rx, l)
+        shown += 1
+    }
+    if shown > 0 { out.push("]") }
+    if more > 0 { out.push(",\"more_logs\":$more") }
+}
+
+fn put_waterfall(mut out: str, rx: lens.core.Redactor, id: lens.core.TraceId, t: lens.store.Trace, args: WaterfallArgs) {
+    let start = std.u64.MAX
+    let end: u64 = 0
+    let failed: u64 = 0
+    for s in t.spans {
+        start = std.num.min(start, s.span.start_ns)
+        end = std.num.max(end, s.span.end_ns)
+        if s.span.status == .Error { failed += 1 }
+    }
+    out.push("{\"trace_id\":\"${id.to_hex()}\"")
+    if !t.spans.is_empty() {
+        out.push(",\"start\":")
+        lens.store.put_time(mut out, start)
+        out.push(",\"duration_ms\":")
+        put_ms(mut out, end.saturating_sub(start))
+    }
+    out.push(",\"span_count\":${t.spans.len()},\"failed_spans\":$failed,\"spans\":[")
+    let index = by_id(t.spans)
+    let keep = if args.errors_only ?? false { leading_to_errors(t) } else { [] }
+    let with_logs = args.include_logs ?? true
+    let (shown, hidden): (u64, u64) = (0, 0)
+    for p in tree_order(t.spans) {
+        let wanted = p.depth <= (args.max_depth ?? std.u64.MAX) && (keep.is_empty() || keep[p.at])
+        if !wanted || shown == SHOWN_SPANS { hidden += 1; continue }
+        let s = t.spans[p.at].span
+        if shown > 0 { out.push(",") }
+        shown += 1
+        out.push("{\"depth\":${p.depth},\"span_id\":\"${s.span.to_hex()}\",\"service\":${std.json.encode(t.spans[p.at].service)},\"name\":${std.json.encode(s.name)},\"offset_ms\":")
+        put_ms(mut out, s.start_ns - start)
+        out.push(",\"duration_ms\":")
+        put_ms(mut out, s.duration_ns())
+        if s.status == .Error { out.push(",\"error\":${std.json.encode(lens.store.prefix(rx.clean(lens.store.failure_of(s.status_message, s.events)), MESSAGE_BYTES))}") }
+        if s.attributes != "{}" {
+            if s.attributes.len() <= 1000 { out.push(",\"attributes\":${s.attributes}") } else { out.push(",\"attributes_bytes\":${s.attributes.len()}") }
+        }
+        if with_logs { put_notes(mut out, rx, t, index, .Some(p.at)) }
+        out.push("}")
+    }
+    out.push("],\"hidden_spans\":$hidden")
+    if with_logs { put_notes(mut out, rx, t, index, .None) }
+    out.push("}")
+}
+
+fn get_trace_waterfall(mut r: lens.store.Reader, rx: lens.core.Redactor, args: WaterfallArgs) -> str needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let id = trace_id(args.trace_id)?
+    let t = r.trace(id, READ_LOGS)?
+    if t.spans.is_empty() && t.logs.is_empty() { fail Refused { reason: "there is no trace ${id.to_hex()}; search_traces lists them" } }
+    let out = ""
+    put_waterfall(mut out, rx, id, t, args)
+    out
+}

@@ -78,7 +78,7 @@ fn put_pane(mut out: str, rows: [lens.store.Row]) {
 }
 
 /// Sends one page what arrived up to `newest`. Its place moves only when the hub took the message.
-fn send_news(mut r: lens.store.Reader, run: str, mut page: Follower, newest: u64) needs { http.SseHub, std.sys.Fs } fails { lens.store.StoreError } {
+fn send_news(mut r: lens.store.Reader, run: str, mut page: Follower, newest: u64) needs { http.SseHub, std.sys.Clock, std.sys.Fs } fails { lens.store.StoreError } {
     let .Some(after) = page.after else {
         if http.SseHub.publish(topic(page.conn), http.SseFrame { event: "reset", id: cursor(run, newest), data: "{}" }) > 0 { page.after = .Some(newest) }
         return
@@ -100,6 +100,12 @@ fn send_all(pages: [Follower], event: str, data: str) needs { http.SseHub } {
     for p in pages { let _ = http.SseHub.publish(topic(p.conn), http.SseFrame { event: event.clone(), data: data.clone() }) }
 }
 
+/// Makes room for one more page. The list is at most `MAX_PAGES` long, so moving the rest up costs nothing.
+fn park_oldest(mut pages: Vec<Follower>) needs { http.SseHub } {
+    let oldest = pages.remove(0) ?? return
+    let _ = http.SseHub.publish(topic(oldest.conn), http.SseFrame { event: "parked", data: "{}" })
+}
+
 /// Serves open pages until `Follows` is closed. Without pages it sleeps.
 fn run_follower(path: str, run: str, link: Link) needs { Follows, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let pages: Vec<Follower> = []
@@ -110,11 +116,7 @@ fn run_follower(path: str, run: str, link: Link) needs { Follows, http.SseHub, s
     while true {
         match move Follows.next(if pages.is_empty() { IDLE_NS } else { TICK_NS }) {
             .Page(page) => {
-                if pages.len() >= MAX_PAGES {
-                    // At most MAX_PAGES long, so moving the rest up costs nothing.
-                    let oldest = pages.remove(0) ?? continue
-                    let _ = http.SseHub.publish(topic(oldest.conn), http.SseFrame { event: "parked", data: "{}" })
-                }
+                if pages.len() >= MAX_PAGES { park_oldest(mut pages) }
                 if pages.is_empty() { worked = std.sys.Clock.now() }
                 pages.push(move page)
                 sent = ""

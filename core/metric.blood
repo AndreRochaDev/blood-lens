@@ -1,0 +1,133 @@
+/// Numbers that programs report from time to time.
+namespace lens.core
+
+/// What the values of a metric say: a level such as a temperature, a total that goes up and down
+/// such as open connections, a count that only grows such as requests, or measurements such as
+/// durations. Of a summary only the number and the sum of its measurements are kept.
+@derive(Copy, Eq, Hash, Show)
+pub enum MetricKind { Gauge, Total, Counter, Histogram, Summary }
+
+pub fn MetricKind.code(k: MetricKind) -> i64 { match k { .Gauge => 0, .Total => 1, .Counter => 2, .Histogram => 3, .Summary => 4 } }
+
+pub fn MetricKind.from_code(code: i64) -> MetricKind { match code { 1 => .Total, 2 => .Counter, 3 => .Histogram, 4 => .Summary, _ => .Gauge } }
+
+pub fn MetricKind.name(k: MetricKind) -> str { match k { .Gauge => "gauge", .Total => "total", .Counter => "counter", .Histogram => "histogram", .Summary => "summary" } }
+
+/// Measurements counted by size: `counts[i]` were above `bounds[i - 1]` and at most `bounds[i]`.
+/// The last count, for which there is no bound, holds the larger ones. Empty when unknown.
+@derive(Eq, Show, std.Default)
+pub struct Buckets { pub bounds: Vec<f64> = [], pub counts: Vec<u64> = [] }
+
+/// More than any SDK sends. A point with more keeps its count and its sum.
+const MAX_BUCKETS: u64 = 1024
+
+/// Buckets that can be trusted: ascending bounds, and one more count than bounds.
+pub fn Buckets.checked(move bounds: Vec<f64>, move counts: Vec<u64>) -> Buckets {
+    if bounds.is_empty() || bounds.len() > MAX_BUCKETS || counts.len() != bounds.len() + 1 { return Buckets {} }
+    for i in 0..bounds.len() { if !bounds[i].is_finite() || (i > 0 && !(bounds[i] > bounds[i - 1])) { return Buckets {} } }
+    Buckets { bounds, counts }
+}
+
+/// The same as text: the bounds, a bar, and the counts.
+pub fn Buckets.to_text(b: Buckets) -> str {
+    let out = ""
+    if b.bounds.is_empty() { return out }
+    for i in 0..b.bounds.len() { if i > 0 { out.push(",") }; std.text.push_f64_shortest(mut out, b.bounds[i]) }
+    out.push("|")
+    for i in 0..b.counts.len() { if i > 0 { out.push(",") }; out.push("${b.counts[i]}") }
+    out
+}
+
+pub fn Buckets.from_text(text: str) -> Buckets {
+    let halves = text.split("|")
+    if halves.len() != 2 { return Buckets {} }
+    let bounds: Vec<f64> = []
+    let counts: Vec<u64> = []
+    for part in halves[0].split(",") { bounds.push(std.num.parse_f64(part) ?? std.f64.NAN) }
+    for part in halves[1].split(",") { counts.push(std.num.parse_u64(part) ?? 0) }
+    Buckets.checked(move bounds, move counts)
+}
+
+/// The same without the bounds between empty buckets, of which an exponential histogram has many.
+fn without_gaps(b: Buckets) -> Buckets {
+    let out = Buckets {}
+    for i in 0..b.bounds.len() {
+        if b.counts[i] == 0 && b.counts[i + 1] == 0 { continue }
+        out.bounds.push(b.bounds[i])
+        out.counts.push(b.counts[i])
+    }
+    if out.bounds.is_empty() { return Buckets {} }
+    out.counts.push(b.counts[b.bounds.len()])
+    out
+}
+
+/// One side of an exponential histogram: `counts[i]` measurements in the bucket `offset + i`.
+struct Side { offset: i32 = 0, counts: Vec<u64> = [] }
+
+/// Bucket `n` of an exponential histogram ends at this power of its base.
+fn edge(scale: i32, n: i64) -> f64 { (n.to_f64() * (-scale.to_f64()).exp2()).exp2() }
+
+/// Turns the buckets of an exponential histogram into ones with explicit bounds.
+fn from_exponential(scale: i32, below: Side, zeros: u64, zero_width: f64, above: Side) -> Buckets {
+    if below.counts.len() + above.counts.len() > MAX_BUCKETS { return Buckets {} }
+    let bounds: Vec<f64> = []
+    let counts: Vec<u64> = [0]
+    if !below.counts.is_empty() {
+        let n = below.counts.len()
+        bounds.push(-edge(scale, below.offset.to_i64() + n.to_i64()))
+        for i in 0..n {
+            counts.push(below.counts[n - 1 - i])
+            bounds.push(-edge(scale, below.offset.to_i64() + (n - 1 - i).to_i64()))
+        }
+        counts.push(zeros)
+    } else { counts[0] = zeros }
+    bounds.push(zero_width)
+    if !above.counts.is_empty() {
+        let start = edge(scale, above.offset.to_i64())
+        // What counts as zero may reach up to the first bucket.
+        if start > zero_width { bounds.push(start); counts.push(0) }
+        for i in 0..above.counts.len() {
+            bounds.push(edge(scale, above.offset.to_i64() + i.to_i64() + 1))
+            counts.push(above.counts[i])
+        }
+    }
+    counts.push(0)
+    without_gaps(Buckets.checked(move bounds, move counts))
+}
+
+/// What one metric said at one moment about one set of attributes.
+@derive(Eq, Show)
+pub struct Point {
+    pub time_ns: u64
+    /// When the counting began, or 0 when that is unknown.
+    pub start_ns: u64 = 0
+    pub attributes: str = "{}"
+    /// The level, the total or the count. For measurements their sum.
+    pub value: f64 = 0.0
+    /// How many measurements there were.
+    pub count: u64 = 0
+    pub buckets: Buckets = Buckets {}
+    /// The smallest and the largest measurement since the counting began, if known.
+    pub low: Option<f64> = .None
+    pub high: Option<f64> = .None
+    /// JSON array of `{"trace_id","span_id","time_ns","value"}`: measurements whose trace is known.
+    pub exemplars: str = "[]"
+}
+
+@derive(Eq, Show)
+pub struct Metric {
+    pub name: str
+    pub scope: str = ""
+    pub unit: str = ""
+    pub description: str = ""
+    pub kind: MetricKind = .Gauge
+    /// Whether each point only counts what is new since the point before.
+    pub delta: bool = false
+    pub points: Vec<Point> = []
+}
+
+fn Metric.weight(m: Metric) -> u64 {
+    let n = 256 + m.name.len() + m.description.len()
+    for p in m.points { n += 192 + p.attributes.len() + p.exemplars.len() + 16 * p.buckets.counts.len() }
+    n
+}

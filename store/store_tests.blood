@@ -66,7 +66,7 @@ fn skip_to(mut disk: Disk, first: u64) needs { std.sys.Fs } fails { bsqlite.Erro
 }
 
 test "memory and SQLite answer every query alike" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let disk = Disk.open_memory()?
         defer Disk.close(move disk)
         // The first rows go to one full-text index and the rest to the next.
@@ -93,14 +93,14 @@ test "memory and SQLite answer every query alike" (seed: u64, mut t: std.Tape) {
             let limit = t.pick(12)
             for row in hot.search(q) { if row.id >= cut && expected.len() < limit { expected.push(row.clone()) } }
             q.limit = limit
-            let found = search_logs(mut disk.db, q)?
+            let found = search_logs(mut disk.db, q, std.u64.MAX)?.rows
             if found != expected { std.r#test.fail_msg("[$words] disk: $found memory: $expected") }
         }
     }
 }
 
 test "pages join up without gaps or repeats" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let disk = Disk.open_memory()?
         defer Disk.close(move disk)
         let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
@@ -110,7 +110,7 @@ test "pages join up without gaps or repeats" {
         let seen: u64 = 0
         let last = std.u64.MAX
         while true {
-            let page = search_logs(mut disk.db, q)?
+            let page = search_logs(mut disk.db, q, std.u64.MAX)?.rows
             if page.is_empty() { break }
             for row in page { assert row.id < last; last = row.id; seen += 1 }
             q.before_id = last
@@ -196,7 +196,7 @@ test "errors are grouped by signature and services are counted" {
 }
 
 test "a sweep frees space, drops the oldest logs and never splits a trace" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let disk = Disk.open_memory()?
         defer Disk.close(move disk)
         for n in 0u64..20 {
@@ -214,7 +214,7 @@ test "a sweep frees space, drops the oldest logs and never splits a trace" {
         while disk.sweep(before / 2)? {}
         assert disk.used_bytes()? <= before / 2
         let q = LogQuery { filter: lens.core.Filter.parse("line")?, limit: 10_000 }
-        let rows = search_logs(mut disk.db, q)?
+        let rows = search_logs(mut disk.db, q, std.u64.MAX)?.rows
         assert rows.len() > 500 && rows.len() < 4000
         assert rows[0].log.body.starts_with("line 19 199")
         // What is left is one unbroken run of the newest rows.
@@ -241,7 +241,7 @@ fn hello() -> lens.core.Batch {
 }
 
 test "after a failure the store starts over on a new connection and goes on" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let disk = Disk.open("/logs.sqlite")?
         defer Disk.close(move disk)
         assert disk.write([hello()])? == 1
@@ -250,7 +250,7 @@ test "after a failure the store starts over on a new connection and goes on" {
         disk.stale = true
         assert !disk.index(100)?
         let q = LogQuery { filter: lens.core.Filter.parse("hello service=api")? }
-        assert search_logs(mut disk.db, q)?.len() == 2
+        assert search_logs(mut disk.db, q, std.u64.MAX)?.rows.len() == 2
         // Both logs share the one resource that was stored before the failure.
         assert first_int(disk.db.query("SELECT count(*) FROM resources")?) == 1
     }
@@ -315,5 +315,54 @@ test "logs too large to read at once are indexed and found" {
             assert r.trace(trace, 1000)?.logs.len() > 100
             while disk.index(4000)? {}
         }
+    }
+}
+
+test "a database from before there were metrics can still be used" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let old = bsqlite.Database.open_rw_with_key("/old.sqlite", hash_key()?)?
+        let made = try { old.exec("BEGIN IMMEDIATE; $SCHEMA PRAGMA user_version=1; COMMIT")? }
+        bsqlite.Database.close(move old)
+        let _ = made?
+        // Reading changes nothing, so there are no metrics yet.
+        let all = LogQuery { filter: lens.core.Filter.parse("")? }
+        let r = Reader.open("/old.sqlite")?
+        let empty = try { (r.search(all)?.len(), r.metrics(MetricQuery {}, std.u64.MAX)?.rows.len(), r.metric(MetricQuery { name: "a" }, std.u64.MAX)? is .None) }
+        Reader.close(move r)
+        assert empty? == (0, 0, true)
+        for id in [1u64, 2] {
+            let disk = Disk.open("/old.sqlite")?
+            let first = try { disk.write([lens.core.Batch { groups: [lens.core.Group { logs: [lens.core.Log { time_ns: 5, observed_ns: 5, body: "x" }], metrics: [lens.core.Metric { name: "a", points: [lens.core.Point { time_ns: id }] }] }] }])? }
+            Disk.close(move disk)
+            assert first? == id
+        }
+        let r = Reader.open("/old.sqlite")?
+        defer Reader.close(move r)
+        let found = r.metrics(MetricQuery {}, std.u64.MAX)?
+        assert found.rows.len() == 1 && found.rows[0].series == 1 && r.newest_id()? == 2
+    }
+}
+
+fn says(body: str) -> lens.core.Batch {
+    let metric = lens.core.Metric { name: "a", points: [lens.core.Point { time_ns: 1 }] }
+    lens.core.Batch { groups: [lens.core.Group { logs: [lens.core.Log { time_ns: 5, observed_ns: 5, body: body.clone() }], metrics: [metric] }] }
+}
+
+test "a snapshot holds the whole session, and later changes do not reach it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = Disk.open("/live.sqlite")?
+        defer Disk.close(move disk)
+        for i in 0..50u64 { let _ = disk.write([says("early $i")])? }
+        let r = Reader.open("/live.sqlite")?
+        let image = try r.snapshot()
+        Reader.close(move r)
+        std.sys.Fs.write("/kept.sqlite", image?)?
+        let _ = disk.write([says("late")])?
+        let kept = Reader.open("/kept.sqlite")?
+        defer Reader.close(move kept)
+        // The words of the last logs may still wait to be indexed. They are found all the same.
+        assert kept.search(LogQuery { filter: lens.core.Filter.parse("early")? })?.len() == 50
+        assert kept.search(LogQuery { filter: lens.core.Filter.parse("late")? })?.is_empty()
+        assert kept.metrics(MetricQuery {}, std.u64.MAX)?.rows.len() == 1
     }
 }

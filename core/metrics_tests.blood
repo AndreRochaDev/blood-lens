@@ -1,20 +1,153 @@
 namespace lens.core
 
-fn points(kind: proto.FieldNumber, count: u64) -> Vec<u8> {
+const EXAMPLE: TraceId = TraceId { hi: 1, lo: 2 }
+
+fn add_metric(mut metrics: Vec<Vec<u8>>, name: str, kind: proto.FieldNumber, points: [Vec<u8>], temporality: i32, monotonic: bool) {
     let data = proto.Writer.new()
-    // An empty point, one with a field, and a setting of the metric that is not a point.
-    for i in 0..count { let p = proto.Writer.new(); if i > 0 { p.fixed64(3, i) }; data.message(1, p.finish()) }
-    data.present_int64(2, 2)
-    let metric = proto.Writer.new()
-    metric.string(1, "requests")
-    metric.message(kind, data.finish())
-    metric.finish()
+    for p in points { data.message(1, p) }
+    if temporality > 0 { data.enum_i32(2, temporality) }
+    if monotonic { data.bool(3, true) }
+    let m = proto.Writer.new()
+    m.string(1, name)
+    m.string(3, "s")
+    m.message(kind, data.finish())
+    metrics.push(m.finish())
 }
 
-test "every kind of metric point is counted" {
-    let export = fixtures.request("api", "app", [points(5, 1), points(7, 2), points(9, 3), points(10, 4), points(11, 5), points(12, 6)])
-    assert count_metric_points(export, AT)? == 15
-    assert count_metric_points([], AT)? == 0
-    let cut = try { count_metric_points(export[..export.len() - 1], AT)? }
-    assert cut is .Err(_)
+/// The same metrics in Protobuf and in JSON: one of every kind.
+fn as_proto() -> Vec<u8> {
+    let example = proto.Writer.new()
+    example.fixed64(2, 90)
+    example.double(3, 0.7)
+    example.bytes(4, SpanId { value: 3 }.to_bytes())
+    example.bytes(5, EXAMPLE.to_bytes())
+    let example = example.finish()
+    let untraced = proto.Writer.new()
+    untraced.double(3, 0.1)
+
+    let open = proto.Writer.new()
+    open.message(7, fixtures.pair("pool", fixtures.any_text("main")))
+    open.fixed64(2, 5)
+    open.fixed64(3, 100)
+    open.sfixed64(6, -4)
+    let ended = proto.Writer.new()
+    ended.fixed64(3, 100)
+    ended.uint32(8, 1)
+    let requests = proto.Writer.new()
+    requests.fixed64(3, 100)
+    requests.double(4, 2.5)
+    requests.message(5, example)
+    let requests = requests.finish()
+
+    let took = proto.Writer.new()
+    took.fixed64(3, 100)
+    took.fixed64(4, 6)
+    took.double(5, 3.25)
+    took.packed_fixed64(6, [1, 2, 3])
+    took.packed_double(7, [0.5, 1.0])
+    took.double(11, 0.1)
+    took.double(12, 1.5)
+    took.message(8, untraced.finish())
+    took.message(8, example)
+
+    let side = proto.Writer.new()
+    side.sint32(1, -1)
+    side.packed_uint64(2, [4, 5])
+    let sizes = proto.Writer.new()
+    sizes.fixed64(3, 100)
+    sizes.fixed64(4, 10)
+    sizes.double(5, 9.0)
+    sizes.fixed64(7, 1)
+    sizes.message(8, side.finish())
+    sizes.double(12, 0.5)
+    sizes.double(13, 2.0)
+
+    let old = proto.Writer.new()
+    old.fixed64(3, 100)
+    old.fixed64(4, 2)
+    old.double(5, 8.0)
+    let old = old.finish()
+
+    let metrics: Vec<Vec<u8>> = []
+    add_metric(mut metrics, "temperature", 5, [requests.clone()], 0, false)
+    add_metric(mut metrics, "open", 7, [open.finish(), ended.finish()], 2, false)
+    add_metric(mut metrics, "requests", 7, [requests.clone()], 1, true)
+    add_metric(mut metrics, "took", 9, [took.finish()], 2, false)
+    add_metric(mut metrics, "sizes", 10, [sizes.finish()], 1, false)
+    add_metric(mut metrics, "old", 11, [old.clone()], 0, false)
+    add_metric(mut metrics, "", 5, [requests.clone(), requests], 0, false)
+    fixtures.request("api", "app", metrics)
+}
+
+const AS_JSON: str = """
+{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"api"}},{"key":"host.name","value":{"stringValue":"laptop"}}]},"scopeMetrics":[{"scope":{"name":"app"},"metrics":[
+{"name":"temperature","unit":"s","gauge":{"dataPoints":[{"timeUnixNano":"100","asDouble":2.5,"exemplars":[{"timeUnixNano":"90","asDouble":0.7,"spanId":"0000000000000003","traceId":"00000000000000010000000000000002"}]}]}},
+{"name":"open","unit":"s","sum":{"aggregationTemporality":2,"dataPoints":[{"attributes":[{"key":"pool","value":{"stringValue":"main"}}],"startTimeUnixNano":"5","timeUnixNano":100,"asInt":"-4"},{"timeUnixNano":"100","flags":1}]}},
+{"name":"requests","unit":"s","sum":{"aggregationTemporality":1,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"100","asDouble":2.5,"exemplars":[{"timeUnixNano":"90","asDouble":0.7,"spanId":"0000000000000003","traceId":"00000000000000010000000000000002"}]}]}},
+{"name":"took","unit":"s","histogram":{"aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"100","count":"6","sum":3.25,"bucketCounts":["1","2","3"],"explicitBounds":[0.5,1],"min":0.1,"max":1.5,"exemplars":[{"asDouble":0.1},{"timeUnixNano":"90","asDouble":0.7,"spanId":"0000000000000003","traceId":"00000000000000010000000000000002"}]}]}},
+{"name":"sizes","unit":"s","exponentialHistogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"100","count":10,"sum":9,"zeroCount":"1","min":0.5,"max":2,"positive":{"offset":-1,"bucketCounts":["4","5"]}}]}},
+{"name":"old","unit":"s","summary":{"dataPoints":[{"timeUnixNano":"100","count":"2","sum":8}]}},
+{"gauge":{"dataPoints":[{},{}]}}
+]}]}]}
+"""
+
+test "metrics of every kind mean the same in Protobuf and in JSON" {
+    let batch = decode_metrics(Redactor.off(), as_proto(), AT)?
+    assert batch == decode_metrics_json(Redactor.off(), AS_JSON, AT)?
+    assert batch.rejected == 2 && batch.groups.len() == 1 && batch.len() == 6
+    let g = batch.groups[0]
+    assert g.resource.service == "api" && g.metrics.len() == 6
+    let kinds: Vec<str> = []
+    for m in g.metrics { kinds.push("${m.name} ${m.kind.name()} ${m.delta}") }
+    assert kinds == ["temperature gauge false", "open total false", "requests counter true", "took histogram false", "sizes histogram true", "old summary false"]
+    let open = g.metrics[1].points
+    assert open.len() == 1 && open[0] == Point { time_ns: 100, start_ns: 5, attributes: "{\"pool\":\"main\"}", value: -4.0 }
+    let took = g.metrics[3].points[0]
+    assert took.count == 6 && took.value == 3.25 && took.low == .Some(0.1) && took.high == .Some(1.5) && took.buckets == Buckets { bounds: [0.5, 1.0], counts: [1, 2, 3] }
+    assert took.exemplars == "[{\"trace_id\":\"00000000000000010000000000000002\",\"span_id\":\"0000000000000003\",\"time_ns\":\"90\",\"value\":0.7}]"
+    // Powers of two: one zero, four up to 1 and five up to 2.
+    assert g.metrics[4].points[0].buckets == Buckets { bounds: [0.0, 0.5, 1.0, 2.0], counts: [1, 0, 4, 5, 0] }
+    assert g.metrics[5].points[0].count == 2 && g.metrics[5].points[0].value == 8.0
+}
+
+test "exponential buckets on both sides of zero are in order" {
+    let b = from_exponential(0, Side { offset: 1, counts: [7, 8] }, 3, 0.25, Side { offset: 0, counts: [9] })
+    assert b == Buckets { bounds: [-8.0, -4.0, -2.0, 0.25, 1.0, 2.0], counts: [0, 8, 7, 3, 0, 9, 0] }
+    // Empty buckets side by side are one.
+    assert from_exponential(0, Side {}, 0, 0.0, Side { counts: [0, 0, 5, 0, 0, 6] }) == Buckets { bounds: [4.0, 8.0, 32.0, 64.0], counts: [0, 5, 0, 6, 0] }
+    // Nonsense from a broken program must not become a chart.
+    assert from_exponential(100_000, Side {}, 0, 0.0, Side { counts: [1, 1] }) == Buckets {}
+    assert from_exponential(-10, Side {}, 0, 0.0, Side { offset: 2_000_000_000, counts: [1, 1] }) == Buckets {}
+    assert Buckets.checked([1.0, 1.0], [1, 1, 1]) == Buckets {} && Buckets.checked([1.0], [1]) == Buckets {}
+}
+
+test "buckets survive being stored as text" (seed: u64, mut t: std.Tape) {
+    let bounds: Vec<f64> = []
+    let counts: Vec<u64> = [t.pick(9)]
+    let at = t.pick(1000).to_f64() - 500.0
+    for _ in 0..t.pick(6) {
+        at += (t.pick(1000) + 1).to_f64() / 7.0
+        bounds.push(at)
+        counts.push(t.pick(1_000_000))
+    }
+    let b = Buckets.checked(move bounds, move counts)
+    assert Buckets.from_text(b.to_text()) == b
+    assert Buckets.from_text("x|1,2") == Buckets {} && Buckets.from_text("") == Buckets {}
+}
+
+test "secrets are hidden in metrics too" {
+    let rx = Redactor.new([])?
+    let body = AS_JSON.replace("\"main\"", "\"Bearer abcdefghijklmnop.qrstuv\"").replace("\"pool\"", "\"x-api-key\"")
+    let batch = decode_metrics_json(rx, body, AT)?
+    assert batch.groups[0].metrics[1].points[0].attributes == "{\"x-api-key\":\"${REDACTED}\"}"
+}
+
+test "any cut of a metrics export fails cleanly or gives whole points" (seed: u64, mut t: std.Tape) {
+    let whole = as_proto()
+    whole.truncate(t.pick(whole.len()))
+    if whole.len() > 0 && t.bool() { let at = t.pick(whole.len()); whole[at] = t.pick(256).to_u8() }
+    match try decode_metrics(Redactor.off(), whole, AT) {
+        .Ok(batch) => for g in batch.groups { for m in g.metrics { for p in m.points { assert p.value.is_finite() && p.time_ns > 0 } } }
+        .Err(e) => assert e.reason != ""
+    }
 }

@@ -109,6 +109,14 @@ fn node_to_json(rx: Redactor, n: std.json.DocNode, mut out: std.bytes.Bytes) {
     }
 }
 
+/// JSON text without its secrets, whether named by a key or recognised by their shape.
+pub fn Redactor.clean_json(r: Redactor, text: str) -> str fails { BadPayload } {
+    let doc = std.json.Doc.parse(text) catch { e => fail BadPayload { at: e.offset(), reason: "invalid JSON: ${e.format()}" } }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    node_to_json(r, doc.root(), mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Writes any JSON value at the open key. Objects become dotted keys.
 fn put_node(rx: Redactor, mut w: AttrWriter, n: std.json.DocNode) {
     match n.kind() {

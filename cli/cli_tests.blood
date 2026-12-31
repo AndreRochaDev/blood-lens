@@ -43,7 +43,7 @@ test "a trace shows every span, also orphans and circles" {
 }
 
 /// Plays one second per step and returns the step that stopped, or -1.
-fn stops_at(wrapped: bool, view: bool, asked: [bool], ended: [bool]) -> i64 {
+priv fn stops_at(wrapped: bool, view: bool, asked: [bool], ended: [bool]) -> i64 {
     let w = Watch { wrapped, view }
     for i in 0..asked.len() { if next_step(mut w, asked[i], ended[i], i * 1000) == .Stop { return i.to_i64() } }
     -1

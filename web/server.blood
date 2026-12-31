@@ -11,6 +11,12 @@ const INFO: u32 = 8
 const HISTOGRAM: u32 = 9
 const TRACES: u32 = 10
 const ONE_TRACE: u32 = 11
+const MCP: u32 = 12
+const END_MCP: u32 = 13
+const GUIDE: u32 = 14
+const METRICS: u32 = 15
+const ONE_METRIC: u32 = 16
+const SNAPSHOT: u32 = 17
 
 const MAX_PANES: u64 = 4
 /// What may wait in memory for a page that reads slowly. Beyond this it is disconnected, and
@@ -42,6 +48,7 @@ fn asset_named(name: str) -> http.Response {
         "base.js" => asset(BASE_JS, script)
         "logs.js" => asset(LOGS_JS, script)
         "traces.js" => asset(TRACES_JS, script)
+        "metrics.js" => asset(METRICS_JS, script)
         "app.js" => asset(APP_JS, script)
         _ => http.Response.status(404)
     }
@@ -72,8 +79,20 @@ fn open_stream(run: str, conn: http.ConnId, req: http.Request) -> http.Outcome n
     .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, max_queue_bytes: MAX_UNREAD } }
 }
 
-/// `receiver` is the address that programs send OpenTelemetry to.
-pub layer Exchange.Web(path: str, run: str, receiver: str): http.Exchange needs { Follows, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+/// What takes long enough to need a worker task.
+fn work(path: str, run: str, agents: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match req.route_id { MCP | END_MCP => answer_agent(agents, path, req), _ => answer(path, run, req) }
+}
+
+/// What the page needs to know about the program behind it.
+fn describe(from: From) -> str {
+    match from {
+        .Receiver { address } => "{\"version\":\"0.1.0\",\"receiver\":${std.json.encode(address)}}"
+        .Saved { name } => "{\"version\":\"0.1.0\",\"saved\":${std.json.encode(name)}}"
+    }
+}
+
+pub layer Exchange.Web(path: str, run: str, from: From, agents: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>): http.Exchange needs { Follows, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", PAGE)?
         b.add(.Get, "/assets/{name}", ASSET)?
@@ -86,6 +105,13 @@ pub layer Exchange.Web(path: str, run: str, receiver: str): http.Exchange needs 
         b.add(.Get, "/api/v1/histogram", HISTOGRAM, slow)?
         b.add(.Get, "/api/v1/traces", TRACES, slow)?
         b.add(.Get, "/api/v1/traces/{id}", ONE_TRACE, slow)?
+        b.add(.Get, "/api/v1/metrics", METRICS, slow)?
+        b.add(.Get, "/api/v1/metric", ONE_METRIC, slow)?
+        b.add(.Get, "/api/v1/snapshot", SNAPSHOT, slow)?
+        b.add(.Get, "/llms.txt", GUIDE)?
+        // Without a GET route, agents learn that this server sends nothing by itself.
+        b.add(.Post, "/mcp", MCP, slow)?
+        b.add(.Delete, "/mcp", END_MCP, slow)?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -102,9 +128,10 @@ pub layer Exchange.Web(path: str, run: str, receiver: str): http.Exchange needs 
         match req.route_id {
             PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8"))
             ASSET => .Reply(asset_named(req.param(0) ?? ""))
-            INFO => .Reply(json_answer(200, "{\"version\":\"0.1.0\",\"receiver\":${std.json.encode(receiver)}}"))
+            INFO => .Reply(json_answer(200, describe(from)))
             STREAM_LOGS => open_stream(run, meta.conn_id, req) catch { e => .Reply(refusal(e)) }
-            _ => .Reply(answer(path, run, req))
+            GUIDE => .Reply(asset(lens.agent.GUIDE, "text/plain; charset=utf-8"))
+            _ => .Reply(work(path, run, agents, req))
         }
     }
 
@@ -117,6 +144,6 @@ pub layer Exchange.Web(path: str, run: str, receiver: str): http.Exchange needs 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { http.SseHub.unsubscribe_all(meta.conn_id) }
 }
 
-pub layer WorkerHandler.Search(path: str, run: str): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer(path, run, req)) }
+pub layer WorkerHandler.Search(path: str, run: str, agents: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(work(path, run, agents, req)) }
 }

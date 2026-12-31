@@ -47,13 +47,14 @@ test "requests that cannot be read are refused with the right status" {
     }
 }
 
-test "metrics are counted and refused, so exporters know they were dropped" {
+test "metrics are queued, and exporters hear about those without a name" {
     provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000), App.Otlp(lens.core.Redactor.off()) } {
-        let body = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"a\",\"sum\":{\"dataPoints\":[{},{}]}},{\"name\":\"b\",\"gauge\":{\"dataPoints\":[{}]}}]}]}]}"
+        let body = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"a\",\"sum\":{\"dataPoints\":[{\"asInt\":\"3\"},{}]}},{\"gauge\":{\"dataPoints\":[{}]}}]}]}]}"
         let r = http.call(.Post, "/v1/metrics", JSON, body)
         assert r.status == 200
-        assert std.bytes.eq(r.body.as_bytes(), "{\"partialSuccess\":{\"rejectedDataPoints\":\"3\",\"errorMessage\":\"blood-lens does not store metrics yet\"}}")
-        assert Intake.waiting() == 0
+        assert std.bytes.eq(r.body.as_bytes(), "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metrics without a name were dropped\"}}")
+        let batch = next()
+        assert batch.len() == 2 && batch.groups[0].metrics[0].points[0].value == 3.0
     }
 }
 

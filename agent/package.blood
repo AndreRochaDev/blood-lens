@@ -1,0 +1,12 @@
+/// What AI agents can ask over MCP. The tools only read, and they answer briefly.
+Package {
+    name: "lens.agent"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "lens.core" }
+        Dep { name: "lens.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

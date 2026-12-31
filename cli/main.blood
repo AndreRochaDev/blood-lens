@@ -11,6 +11,11 @@ pub fn main() -> u8 {
                 .Trace(a) => trace(a)?
                 .Services(from) => services(from)?
                 .Errors(a) => errors(a)?
+                .Metrics(a) => metrics(a)?
+                .Export(a) => export_trace(a)?
+                .Save(a) => save(a)?
+                .Open(a) => open_saved(a)?
+                .Mcp(from) => serve_agent(from)?
             }
             0
         } catch {

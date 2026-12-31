@@ -1,0 +1,44 @@
+/// MCP for AI agents, at `/mcp` beside the page.
+namespace lens.web
+
+fn new_agents() -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
+    let config = lens.agent.session_config()
+    let most = config.max_message_bytes
+    mcp.http.Server.new(mcp.http.Server.Config { session: move config, max_message_bytes: most, max_sessions: 256 }, lens.agent.catalog()?)?
+}
+
+/// `agents` holds the sessions of all agents. The question itself is answered outside the lock.
+fn talk(agents: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>, path: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { mcp.Error, mcp.http.Error, std.os.Errno } {
+    let mcp.http.Outcome { response, event, stream_id, .. } = std.sync.Shared.with_mutex<mcp.http.Server, mcp.http.Outcome>(agents) { mut s => s.handle_http(req)? }
+    if move event is .Some(asked) { if stream_id is .Some(id) {
+        match move asked {
+            .CallTool(c) => {
+                let result = lens.agent.call(path, c.name, c.arguments_raw)
+                std.sync.Shared.with_mutex<mcp.http.Server, ()>(agents) { mut s => { let _ = s.reply_tool(id, move result) } }
+            }
+            .ReadResource(read) => {
+                let found = lens.agent.read_resource(path, read.uri)
+                std.sync.Shared.with_mutex<mcp.http.Server, ()>(agents) { mut s =>
+                    match move found {
+                        .Some(contents) => { let _ = s.reply_resource_contents(id, [move contents])? }
+                        .None => { let _ = s.reply_error(id, lens.agent.no_resource(read.uri)) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    } }
+    std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(agents) { mut s => s.finish_http_response(move response) }
+}
+
+/// Answers one message of an agent. It runs on a worker task, since a question can take two seconds.
+fn answer_agent(agents: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>, path: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    talk(agents, path, req) catch {
+        mcp.Error { message, .. } => broken(message)
+        mcp.http.Error { message, .. } => broken(message)
+        std.os.Errno { code } => broken("system error $code")
+    }
+}
+
+fn broken(why: str) -> http.Response { json_answer(500, "{\"error\":${std.json.encode("the MCP server failed: $why")}}")
+}

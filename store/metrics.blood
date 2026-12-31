@@ -1,0 +1,341 @@
+/// Metrics in the SQLite tier: written point by point, read as the lines of a chart.
+namespace lens.store
+
+/// Exporters resend a batch when a reply gets lost, so a point may arrive twice.
+const INSERT_POINT: str = "INSERT INTO points(series_id,time_ns,start_ns,value,count,buckets,exemplars,low,high) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT DO NOTHING"
+
+/// Beyond this many series the memory of the writer starts afresh and asks the database again.
+const KNOWN_SERIES: u64 = 65_536
+
+fn hash_text(mut hash: std.hash.Xxh64, part: str) {
+    hash.update(part)
+    hash.update([0u8])
+}
+
+/// Tells series apart. A collision would mix two of them in one line.
+fn series_print(resource: i64, m: lens.core.Metric, attributes: str) -> u64 {
+    let hash = std.hash.Xxh64.new(resource.to_u64())
+    hash.update([m.kind.code().to_u8(), if m.delta { 1u8 } else { 0u8 }])
+    hash_text(mut hash, m.name)
+    hash_text(mut hash, m.scope)
+    hash_text(mut hash, m.unit)
+    hash_text(mut hash, attributes)
+    hash.finish()
+}
+
+fn series_id(mut db: bsqlite.Database, mut known: std.SecureMap<u64, i64>, resource: i64, m: lens.core.Metric, attributes: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let print = series_print(resource, m, attributes)
+    if known.get_cloned(print) is .Some(id) { return id }
+    if known.len() >= KNOWN_SERIES { known.clear() }
+    let stored = db.query_params("SELECT id FROM series WHERE fingerprint=?1", [bsqlite.OwnedVal.Int(print.to_i64())])?
+    let id = first_int(stored)
+    if id == 0 {
+        let _ = db.exec_params("INSERT INTO series(fingerprint,resource_id,name,scope,unit,description,kind,delta,attributes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", [bsqlite.OwnedVal.Int(print.to_i64()), .Int(resource), text(m.name), text(m.scope), text(m.unit), text(m.description), .Int(m.kind.code()), .Int(if m.delta { 1 } else { 0 }), text(attributes)])?
+        id = db.last_insert_rowid()
+    }
+    known.insert(print, id)
+    id
+}
+
+/// Stores all points. Tables take turns as little as possible, since bsqlite batches the writes to
+/// one table only.
+fn write_metrics(mut db: bsqlite.Database, mut known: std.SecureMap<u64, i64>, batches: [lens.core.Batch], ids: [i64]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let of_points: Vec<i64> = []
+    let g: u64 = 0
+    for batch in batches { for group in batch.groups {
+        for m in group.metrics { for p in m.points { of_points.push(series_id(mut db, mut known, ids[g], m, p.attributes)?) } }
+        g += 1
+    } }
+    // The last point of each series, and its time.
+    let newest: Map<i64, (i64, u64)> = Map.new()
+    let st = db.prepare(INSERT_POINT)?
+    let wrote = try {
+        let at: u64 = 0
+        for batch in batches { for group in batch.groups { for m in group.metrics { for p in m.points {
+            let series = of_points[at]
+            at += 1
+            st.bind(1, .Int(series))?
+            st.bind(2, ns(p.time_ns))?
+            st.bind(3, ns(p.start_ns))?
+            st.bind(4, .Real(p.value))?
+            st.bind(5, ns(p.count))?
+            st.bind(6, text(p.buckets.to_text()))?
+            st.bind(7, text(p.exemplars))?
+            st.bind(8, if p.low is .Some(v) { .Real(v) } else { .Null })?
+            st.bind(9, if p.high is .Some(v) { .Real(v) } else { .Null })?
+            let before = db.total_changes()
+            let _ = st.step(mut db)?
+            st.reset(mut db)?
+            if db.total_changes() == before { continue }
+            let time = if newest.get_cloned(series) is .Some((_, t)) { std.num.max(t, p.time_ns) } else { p.time_ns }
+            let _ = newest.put(series, (db.last_insert_rowid(), time))
+        } } } }
+    }
+    end(move st, mut db)?
+    wrote?
+    for (series, (point, time)) in newest.entries() {
+        let _ = db.exec_params("UPDATE series SET last_point=?2, last_ns=max(last_ns,?3) WHERE id=?1", [bsqlite.OwnedVal.Int(series), .Int(point), ns(time)])?
+    }
+}
+
+pub struct MetricQuery {
+    pub service: Option<str> = .None
+    /// Part of the name, in lower or upper case.
+    pub name: str = ""
+    pub since_ns: u64 = 0
+    pub until_ns: u64 = std.u64.MAX
+    /// The most steps a line may have.
+    pub steps: u64 = 60
+}
+
+/// A metric of one service, all its series together.
+@derive(Show)
+pub struct MetricRow {
+    pub service: str
+    pub name: str
+    pub unit: str
+    pub description: str
+    pub kind: lens.core.MetricKind
+    pub delta: bool
+    pub series: u64
+    pub last_ns: u64
+    /// What `values` are: "", "per second", "95th percentile" or "mean".
+    pub shows: str = ""
+    /// One for each step of the chart, `.None` where nothing is known.
+    pub values: Vec<Option<f64>> = []
+}
+
+pub struct Metrics {
+    pub frame: lens.core.Frame
+    /// By service and name.
+    pub rows: Vec<MetricRow>
+    /// False when time ran out or there were too many series.
+    pub complete: bool = true
+}
+
+/// A measurement whose trace is known.
+@derive(Copy, Show)
+pub struct Example { pub trace: lens.core.TraceId, pub span: lens.core.SpanId, pub time_ns: u64, pub value: f64 }
+
+/// One metric with one set of attributes.
+@derive(Show)
+pub struct Line { pub attributes: str, pub overall: lens.core.Overall, pub values: Vec<Option<f64>> }
+
+/// Everything about one metric of one service.
+pub struct MetricDetail {
+    pub frame: lens.core.Frame
+    pub about: MetricRow
+    /// Those that say most, at most `MAX_LINES`.
+    pub lines: Vec<Line>
+    /// How many measurements per second, and the sizes that half, 95% and 99% of them stay within.
+    pub rate: Vec<Option<f64>> = []
+    pub p50: Vec<Option<f64>> = []
+    pub p95: Vec<Option<f64>> = []
+    pub p99: Vec<Option<f64>> = []
+    /// The newest first.
+    pub examples: Vec<Example> = []
+    pub complete: bool = true
+}
+
+const MAX_LINES: u64 = 100
+const MAX_EXAMPLES: u64 = 200
+/// The most series that one question reads.
+const MAX_SERIES: u64 = 10_000
+
+/// A row of the table `series`.
+struct SeriesRow { id: i64, service: str, name: str, unit: str, description: str, kind: lens.core.MetricKind, delta: bool, attributes: str, last_ns: u64 }
+
+/// The series that `q` asks for, by service and name.
+priv fn find_series(mut db: bsqlite.Database, q: MetricQuery, exact: bool, mut complete: bool) -> Vec<SeriesRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let services = Services.load(mut db)?
+    let params: Vec<bsqlite.OwnedVal> = [ns(q.since_ns)]
+    let also = ""
+    if q.service is .Some(name) {
+        let ids = services.ids(name)
+        if ids == "()" { return [] }
+        also.push(" AND resource_id IN $ids")
+    }
+    if q.name != "" {
+        params.push(text(q.name))
+        also.push(if exact { " AND name = ?2" } else { " AND instr(lower(name), lower(?2)) > 0" })
+    }
+    let size = MAX_SERIES
+    let rows = read_page(mut db, "SELECT id, resource_id, name, unit, description, kind, delta, attributes, last_ns FROM series WHERE last_ns >= ?1$also ORDER BY id DESC", params, mut size)?
+    if rows.len() == size { complete = false }
+    let out: Vec<SeriesRow> = []
+    for i in 0..rows.len() {
+        out.push(SeriesRow {
+            id: int_at(rows, i, 0), service: services.name(count_at(rows, i, 1)), name: text_at(rows, i, 2), unit: text_at(rows, i, 3), description: text_at(rows, i, 4)
+            kind: lens.core.MetricKind.from_code(int_at(rows, i, 5)), delta: int_at(rows, i, 6) == 1, attributes: text_at(rows, i, 7), last_ns: count_at(rows, i, 8)
+        })
+    }
+    out.sort_by() { (a: SeriesRow, b: SeriesRow) -> Ordering => match a.service.cmp(b.service) { .Equal => match a.name.cmp(b.name) { .Equal => a.id.cmp(b.id), other => other }, other => other } }
+    out
+}
+
+const FIRST_NS: u64 = 60_000_000_000
+
+/// The time that a chart of `found` covers. Without a limit that is the time in which points came.
+fn frame_of(mut db: bsqlite.Database, q: MetricQuery, found: [SeriesRow], now_ns: u64) -> lens.core.Frame needs { std.sys.Fs } fails { bsqlite.Error } {
+    let last: u64 = 0
+    for s in found { last = std.num.max(last, s.last_ns) }
+    let from = if q.since_ns > 0 { q.since_ns } else {
+        // The oldest came first, but not in order within one export. The first report of a program
+        // tells what happened since it started, so up to a minute of that is worth showing.
+        let first = db.query("SELECT time_ns, start_ns FROM points ORDER BY id LIMIT 1000")?
+        let oldest = last
+        for i in 0..first.len() {
+            let (time, start) = (count_at(first, i, 0), count_at(first, i, 1))
+            oldest = std.num.min(oldest, if start > 0 && start < time { std.num.max(start, time.saturating_sub(FIRST_NS)) } else { time })
+        }
+        oldest
+    }
+    let to = if q.until_ns < std.u64.MAX { q.until_ns } else if q.since_ns > 0 { now_ns } else { last + 1 }
+    lens.core.Frame.over(from, to, q.steps)
+}
+
+const POINT_COLUMNS: str = "time_ns, start_ns, value, count, buckets, low, high"
+
+fn real_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<f64> { if rows.cell(row, column) is .Some(v) { v.as_f64() } else { .None } }
+
+fn point_at(rows: bsqlite.RowSet, i: u64) -> lens.core.Point {
+    lens.core.Point { time_ns: count_at(rows, i, 0), start_ns: count_at(rows, i, 1), value: real_at(rows, i, 2) ?? 0.0, count: count_at(rows, i, 3), buckets: lens.core.Buckets.from_text(text_at(rows, i, 4)), low: real_at(rows, i, 5), high: real_at(rows, i, 6) }
+}
+
+/// Reads the points of one series that `frame` covers, and the one before, which says how much was
+/// there already.
+fn read_series(mut db: bsqlite.Database, s: SeriesRow, frame: lens.core.Frame) -> lens.core.Series needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = lens.core.Series.new(s.kind, s.delta, frame)
+    let before = db.query_params("SELECT $POINT_COLUMNS FROM points WHERE series_id=?1 AND time_ns<?2 ORDER BY time_ns DESC LIMIT 1", [bsqlite.OwnedVal.Int(s.id), ns(frame.from_ns)])?
+    if before.len() == 1 { out.push(point_at(before, 0)) }
+    let next = frame.from_ns
+    let size = LAST_PAGE
+    loop {
+        // One point after the end tells how much was added until then.
+        let rows = read_page(mut db, "SELECT $POINT_COLUMNS FROM points WHERE series_id=?1 AND time_ns>=?2 ORDER BY time_ns", [bsqlite.OwnedVal.Int(s.id), ns(next)], mut size)?
+        for i in 0..rows.len() {
+            next = count_at(rows, i, 0) + 1
+            out.push(point_at(rows, i))
+            if next > frame.end_ns() { return out }
+        }
+        if rows.len() < size { return out }
+    }
+}
+
+/// How far the series of one metric go: from `from` up to the returned place. A program that
+/// changed the kind of a metric leaves series behind that do not fit the new ones.
+fn same_metric(found: [SeriesRow], from: u64) -> u64 {
+    let to = from
+    while to < found.len() && found[to].service == found[from].service && found[to].name == found[from].name { to += 1 }
+    to
+}
+
+fn describe(found: [SeriesRow], from: u64, to: u64) -> MetricRow {
+    let newest = from
+    for i in from..to { if found[i].last_ns >= found[newest].last_ns { newest = i } }
+    let s = found[newest]
+    MetricRow { service: s.service.clone(), name: s.name.clone(), unit: s.unit.clone(), description: s.description.clone(), kind: s.kind, delta: s.delta, series: 0, last_ns: s.last_ns }
+}
+
+/// The one line that says most about a metric, and what it is.
+fn main_line(kind: lens.core.MetricKind, delta: bool, all: lens.core.Together) -> (str, Vec<Option<f64>>) {
+    match kind {
+        .Gauge => ("", all.values())
+        .Total => (if delta { "per second" } else { "" }, all.values())
+        .Counter => ("per second", all.values())
+        .Histogram | .Summary => {
+            let p95 = all.quantiles(0.95)
+            if p95.any(|v| v is .Some(_)) { ("95th percentile", p95) } else { ("mean", all.means()) }
+        }
+    }
+}
+
+fn list_metrics(mut db: bsqlite.Database, q: MetricQuery, now_ns: u64, until: u64) -> Metrics needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let complete = true
+    let found = find_series(mut db, q, false, mut complete)?
+    let frame = frame_of(mut db, q, found, now_ns)?
+    let rows: Vec<MetricRow> = []
+    let at: u64 = 0
+    while at < found.len() {
+        let to = same_metric(found, at)
+        let row = describe(found, at, to)
+        let all = lens.core.Together.new(row.kind, frame)
+        for i in at..to {
+            if found[i].kind != row.kind || found[i].delta != row.delta { continue }
+            row.series += 1
+            // Without the time to draw them, the names are still worth showing.
+            if std.sys.Clock.now() >= until { complete = false; continue }
+            all.add(read_series(mut db, found[i], frame)?)
+        }
+        let (shows, values) = main_line(row.kind, row.delta, all)
+        row.shows = shows
+        row.values = values
+        rows.push(move row)
+        at = to
+    }
+    Metrics { frame, rows, complete }
+}
+
+/// Adds the examples of one series, the newest first, each only once.
+fn read_examples(mut db: bsqlite.Database, s: SeriesRow, frame: lens.core.Frame, mut out: Vec<Example>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT time_ns, exemplars FROM points WHERE series_id=?1 AND time_ns>=?2 AND time_ns<=?3 AND exemplars<>'[]' ORDER BY time_ns DESC LIMIT 50", [bsqlite.OwnedVal.Int(s.id), ns(frame.from_ns), ns(frame.end_ns())])?
+    for i in 0..rows.len() {
+        let doc = std.json.Doc.parse(text_at(rows, i, 1)) catch { std.json.Bad { .. } => continue }
+        let list = doc.root()
+        let items = list.elems()
+        while items.next(list) is .Some(e) {
+            if out.len() >= MAX_EXAMPLES { return }
+            let (trace, span) = (lens.core.TraceId.from_hex(word_in(e, "trace_id")) ?? { continue }, lens.core.SpanId.from_hex(word_in(e, "span_id")) ?? lens.core.SpanId {})
+            let time = std.num.parse_u64(word_in(e, "time_ns")) ?? 0
+            let value = if e.get("value") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            if out.any(|x| x.trace == trace && x.span == span && x.value == value) { continue }
+            out.push(Example { trace, span, time_ns: if time > 0 { time } else { count_at(rows, i, 0) }, value })
+        }
+    }
+}
+
+fn word_in(n: std.json.DocNode, name: str) -> str { if n.get(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn one_metric(mut db: bsqlite.Database, q: MetricQuery, now_ns: u64, until: u64) -> Option<MetricDetail> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let complete = true
+    let found = find_series(mut db, q, true, mut complete)?
+    if found.is_empty() { return .None }
+    let frame = frame_of(mut db, q, found, now_ns)?
+    let to = same_metric(found, 0)
+    let about = describe(found, 0, to)
+    let all = lens.core.Together.new(about.kind, frame)
+    let lines: Vec<Line> = []
+    let examples: Vec<Example> = []
+    for i in 0..to {
+        if found[i].kind != about.kind || found[i].delta != about.delta { continue }
+        about.series += 1
+        if std.sys.Clock.now() >= until { complete = false; continue }
+        let s = read_series(mut db, found[i], frame)?
+        all.add(s)
+        lines.push(Line { attributes: found[i].attributes.clone(), overall: s.overall(), values: s.values() })
+        read_examples(mut db, found[i], frame, mut examples)?
+    }
+    lines.sort_by() { (a: Line, b: Line) -> Ordering => if a.overall.total.abs() > b.overall.total.abs() { .Less } else if a.overall.total.abs() < b.overall.total.abs() { .Greater } else { a.attributes.cmp(b.attributes) } }
+    lines.truncate(MAX_LINES)
+    examples.sort_by() { (a: Example, b: Example) -> Ordering => b.time_ns.cmp(a.time_ns) }
+    let (shows, values) = main_line(about.kind, about.delta, all)
+    about.shows = shows
+    about.values = values
+    let d = MetricDetail { frame, about, lines, examples, complete }
+    if d.about.kind is .Histogram | .Summary { d.rate = all.values(); d.p50 = all.quantiles(0.5); d.p95 = all.quantiles(0.95); d.p99 = all.quantiles(0.99) }
+    .Some(move d)
+}
+
+fn wall_ns() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+/// The metrics that have points in the time of `q`, reading for at most about `max_ns`.
+pub fn Reader.metrics(mut r: Reader, q: MetricQuery, max_ns: u64) -> Metrics needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    if !r.has_metrics { return Metrics { frame: lens.core.Frame.over(0, 1, 1), rows: [] } }
+    list_metrics(mut r.db, q, wall_ns(), std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}
+
+/// The metric whose name is exactly `q.name`, or `.None` when it has no points in that time.
+pub fn Reader.metric(mut r: Reader, q: MetricQuery, max_ns: u64) -> Option<MetricDetail> needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    if !r.has_metrics { return .None }
+    one_metric(mut r.db, q, wall_ns(), std.sys.Clock.now().saturating_add(max_ns)) catch { e => fail broken(e) }
+}

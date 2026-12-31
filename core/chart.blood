@@ -1,0 +1,286 @@
+/// Turns the points of a metric into the lines of a chart.
+///
+/// Programs report every few seconds or once a minute, and usually how much there was since they
+/// started. A chart wants to know how much there was in each of its steps. So two points in a row
+/// become a stretch of time with what happened in it, spread evenly, and each step of the chart
+/// takes its share of the stretches it touches.
+namespace lens.core
+
+/// The time a chart covers, in `steps` equal parts.
+@derive(Copy, Eq, Show)
+pub struct Frame { pub from_ns: u64, pub step_ns: u64, pub steps: u64 }
+
+/// At least a second per step, and no more steps than `most`.
+pub fn Frame.over(from_ns: u64, to_ns: u64, most: u64) -> Frame {
+    let last = std.num.max(to_ns.saturating_sub(from_ns), 1) - 1
+    let step_ns = std.num.max(last / std.num.max(most, 1) + 1, 1_000_000_000)
+    Frame { from_ns, step_ns, steps: last / step_ns + 1 }
+}
+
+pub fn Frame.end_ns(f: Frame) -> u64 { f.from_ns.saturating_add(f.step_ns.saturating_mul(f.steps)) }
+
+/// Measurements between two sizes.
+@derive(Copy)
+struct Piece { low: f64, high: f64, count: f64 }
+
+/// Adds to `pieces`, which are in order. Those between the same bounds become one.
+fn put_piece(mut pieces: Vec<Piece>, p: Piece) {
+    let (lo, hi) = (0u64, pieces.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let other = pieces[mid]
+        if other.high == p.high && other.low == p.low { pieces[mid].count += p.count; return }
+        if other.high < p.high || (other.high == p.high && other.low < p.low) { lo = mid + 1 } else { hi = mid }
+    }
+    pieces.insert(lo, p) ?? ()
+}
+
+/// What one step of a chart gathers from one series.
+struct Gathered {
+    /// How much of the step the series covers, in nanoseconds.
+    covered: f64 = 0.0
+    /// The level times how long it lasted, or how much was added.
+    amount: f64 = 0.0
+    count: f64 = 0.0
+    /// In order, and at most one between the same bounds.
+    pieces: Vec<Piece> = []
+}
+
+/// What was added between two points.
+struct Added { amount: f64, count: f64, pieces: Vec<Piece> = [] }
+
+/// How many measurements were at most `x`, when `x` is one of the bounds or outside them.
+fn at_most(b: Buckets, x: f64) -> f64 {
+    let n: f64 = 0.0
+    for i in 0..b.bounds.len() {
+        // The same power of two may come out a little different at another scale.
+        if b.bounds[i] > x + x.abs() * 1e-9 { return n }
+        n += b.counts[i].to_f64()
+    }
+    n
+}
+
+/// The measurements in `now` that were not yet in `before`. The bounds may differ, since
+/// exponential histograms merge their buckets as they grow.
+fn new_pieces(before: Buckets, now: Point) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let b = now.buckets
+    let (seen_before, seen_now) = (0.0f64, 0.0f64)
+    for i in 0..b.bounds.len() {
+        seen_now += b.counts[i].to_f64()
+        let already = if before.bounds.is_empty() { 0.0f64 } else { at_most(before, b.bounds[i]) }
+        let count = seen_now - already - seen_before
+        if count > 0.0 { out.push(narrowed(Piece { low: if i == 0 { -std.f64.INFINITY } else { b.bounds[i - 1] }, high: b.bounds[i], count }, now)) }
+        // A count that went down is made up for by the next one.
+        seen_before = std.num.max(seen_before, seen_now - already)
+    }
+    let last = b.bounds.len()
+    if last > 0 {
+        let above = b.counts[last].to_f64() - (if before.bounds.is_empty() { 0.0f64 } else { before.counts[before.bounds.len()].to_f64() })
+        if above > 0.0 { out.push(narrowed(Piece { low: b.bounds[last - 1], high: std.f64.INFINITY, count: above }, now)) }
+    }
+    out
+}
+
+/// Nothing measured lies outside the smallest and the largest measurement. That helps a lot when
+/// buckets are much wider than what is measured, as those of the SDKs are for seconds.
+fn narrowed(move p: Piece, now: Point) -> Piece {
+    if now.low is .Some(v) { if v > p.low && v <= p.high { p.low = v } }
+    if now.high is .Some(v) { if v < p.high && v >= p.low { p.high = v } }
+    // Of what is above the last bound we know no more than that, and durations start at zero.
+    if p.high == std.f64.INFINITY { p.high = p.low }
+    if p.low == -std.f64.INFINITY { p.low = if p.high > 0.0 { 0.0 } else { p.high } }
+    p
+}
+
+/// What `now` adds to `before`, or everything in it when the counting began anew.
+fn added(m: MetricKind, delta: bool, before: Option<Point>, now: Point) -> Added {
+    if !delta { if before is .Some(b) {
+        let restarted = now.start_ns > b.start_ns && now.start_ns >= b.time_ns || (m == .Counter && now.value < b.value) || now.count < b.count
+        if !restarted { return Added { amount: now.value - b.value, count: (now.count - b.count).to_f64(), pieces: new_pieces(b.buckets, now) } }
+    } }
+    Added { amount: now.value, count: now.count.to_f64(), pieces: new_pieces(Buckets {}, now) }
+}
+
+/// The lines of one series, gathered step by step.
+pub struct Series {
+    priv kind: MetricKind
+    priv delta: bool
+    priv frame: Frame
+    priv last: Option<Point>
+    /// The time between the last two points.
+    priv pause_ns: u64
+    priv steps: Vec<Gathered>
+}
+
+pub fn Series.new(kind: MetricKind, delta: bool, frame: Frame) -> Series {
+    let steps: Vec<Gathered> = []
+    for _ in 0..frame.steps { steps.push(Gathered {}) }
+    Series { kind, delta, frame, last: .None, pause_ns: 0, steps }
+}
+
+/// A level is not drawn through a pause this many times longer than the one before.
+const AWAY: u64 = 4
+
+/// Whether a chart shows the values as they are, and not how fast they grow.
+fn is_level(kind: MetricKind) -> bool { kind is .Gauge | .Total }
+
+/// Takes the next point. Points come in the order of their time, the first being the last one
+/// before the chart begins, if there is one.
+pub fn Series.push(mut s: Series, move p: Point) {
+    let f = s.frame
+    let before = s.last.clone()
+    let known = before is .Some(_)
+    let level = is_level(s.kind) && !(s.delta && s.kind == .Total)
+    let from = p.time_ns
+    if before is .Some(b) {
+        let pause = p.time_ns.saturating_sub(b.time_ns)
+        // Nothing is known about the time in which the program was away.
+        if p.start_ns > b.time_ns && p.start_ns < p.time_ns { from = p.start_ns }
+        else if !(level && s.pause_ns > 0 && pause > AWAY * std.num.max(s.pause_ns, 15_000_000_000)) { from = b.time_ns }
+        s.pause_ns = pause
+    } else if !level && p.start_ns > 0 && p.start_ns < p.time_ns { from = p.start_ns }
+    let new = if level { Added { amount: p.value, count: 0.0 } } else { added(s.kind, s.delta, before, p) }
+    // Without knowing since when, a first total says nothing about how fast it grew.
+    let useful = level || known || s.delta || p.start_ns > 0
+    let to = p.time_ns
+    s.last = .Some(move p)
+    if !useful || to < f.from_ns || from >= f.end_ns() || s.steps.is_empty() { return }
+    if to <= from {
+        // A single moment belongs to the step it is in.
+        let at = std.num.min((to - f.from_ns) / f.step_ns, f.steps - 1)
+        s.steps[at].take(new, if level { 1.0 } else { f.step_ns.to_f64() }, 1.0, level, f)
+        return
+    }
+    let length = (to - from).to_f64()
+    let first = from.saturating_sub(f.from_ns) / f.step_ns
+    for at in first..f.steps {
+        let start = f.from_ns + at * f.step_ns
+        if start >= to { break }
+        let covered = (std.num.min(start + f.step_ns, to) - std.num.max(start, from)).to_f64()
+        if covered > 0.0 { s.steps[at].take(new, covered, covered / length, level, f) }
+    }
+}
+
+fn Gathered.take(mut g: Gathered, new: Added, covered: f64, share: f64, level: bool, f: Frame) {
+    // A single moment stands for its whole step, and what follows in the same step for a part of it.
+    g.covered = std.num.min(g.covered + covered, f.step_ns.to_f64())
+    g.amount += new.amount * (if level { covered } else { share })
+    g.count += new.count * share
+    for p in new.pieces { put_piece(mut g.pieces, Piece { count: p.count * share, ..p }) }
+}
+
+/// The value in one step: the level, or how much was added per second.
+fn Gathered.value(g: Gathered, kind: MetricKind, delta: bool) -> Option<f64> {
+    if g.covered <= 0.0 { return .None }
+    if is_level(kind) && !(delta && kind == .Total) { return .Some(g.amount / g.covered) }
+    // Of a program that ran for some milliseconds, nobody wants to know how much a second would bring.
+    .Some((if kind is .Counter | .Total { g.amount } else { g.count }) / std.num.max(g.covered / 1e9, 1.0))
+}
+
+/// For levels the level in each step, else how much there was per second. `.None` where nothing
+/// is known.
+pub fn Series.values(s: Series) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for g in s.steps { out.push(g.value(s.kind, s.delta)) }
+    out
+}
+
+/// What a series says over the whole chart.
+@derive(Copy, Show, std.Default)
+pub struct Overall {
+    /// How much was added or, of measurements, how many there were. For levels their mean.
+    pub total: f64 = 0.0
+    /// Of measurements only.
+    pub mean: Option<f64> = .None
+    pub p95: Option<f64> = .None
+}
+
+pub fn Series.overall(s: Series) -> Overall {
+    let (amount, weight, count) = (0.0f64, 0.0f64, 0.0f64)
+    let pieces: Vec<Piece> = []
+    for g in s.steps {
+        amount += g.amount
+        weight += g.covered
+        count += g.count
+        for p in g.pieces { put_piece(mut pieces, p) }
+    }
+    if s.kind is .Histogram | .Summary { return Overall { total: count, mean: if count > 0.0 { .Some(amount / count) } else { .None }, p95: quantile(pieces, 0.95) } }
+    if !is_level(s.kind) || s.delta { return Overall { total: amount } }
+    Overall { total: if weight > 0.0 { amount / weight } else { 0.0 } }
+}
+
+/// The size that `q` of all measurements stay within. `pieces` are spread evenly between their
+/// bounds. `.None` without measurements.
+fn quantile(pieces: [Piece], q: f64) -> Option<f64> {
+    let total: f64 = 0.0
+    // Where the density changes, and by how much. A piece without width is a jump.
+    let turns: Vec<(f64, f64, f64)> = []
+    for p in pieces {
+        if p.count <= 0.0 { continue }
+        total += p.count
+        if p.high > p.low {
+            let density = p.count / (p.high - p.low)
+            turns.push((p.low, density, 0.0))
+            turns.push((p.high, -density, 0.0))
+        } else { turns.push((p.high, 0.0, p.count)) }
+    }
+    if turns.is_empty() { return .None }
+    turns.sort_by() { (a: (f64, f64, f64), b: (f64, f64, f64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let wanted = q * total
+    let (density, seen) = (0.0f64, 0.0f64)
+    let at = turns[0].0
+    for (x, change, jump) in turns {
+        let here = density * (x - at)
+        if here > 0.0 && seen + here >= wanted { return .Some(at + (x - at) * std.num.max(wanted - seen, 0.0) / here) }
+        seen += std.num.max(here, 0.0) + jump
+        at = x
+        density += change
+        if jump > 0.0 && seen >= wanted { return .Some(x) }
+    }
+    .Some(at)
+}
+
+/// One step of a chart that shows several series as one.
+struct Shared { sum: f64 = 0.0, series: u64 = 0, all: Gathered = Gathered {} }
+
+/// All series of one metric together.
+pub struct Together { priv kind: MetricKind, priv steps: Vec<Shared> }
+
+pub fn Together.new(kind: MetricKind, frame: Frame) -> Together {
+    let steps: Vec<Shared> = []
+    for _ in 0..frame.steps { steps.push(Shared {}) }
+    Together { kind, steps }
+}
+
+pub fn Together.add(mut t: Together, s: Series) {
+    for i in 0..s.steps.len() {
+        let .Some(v) = s.steps[i].value(s.kind, s.delta) else { continue }
+        t.steps[i].sum += v
+        t.steps[i].series += 1
+        t.steps[i].all.amount += s.steps[i].amount
+        t.steps[i].all.count += s.steps[i].count
+        for p in s.steps[i].pieces { put_piece(mut t.steps[i].all.pieces, p) }
+    }
+}
+
+/// The sum of all series, but for gauges their mean: adding up temperatures says nothing.
+pub fn Together.values(t: Together) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for s in t.steps { out.push(if s.series == 0 { .None } else if t.kind == .Gauge { .Some(s.sum / s.series.to_f64()) } else { .Some(s.sum) }) }
+    out
+}
+
+/// The size that `q` of the measurements in each step stay within.
+pub fn Together.quantiles(t: Together, q: f64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for s in t.steps { out.push(quantile(s.all.pieces, q)) }
+    out
+}
+
+/// The mean size of the measurements in each step.
+pub fn Together.means(t: Together) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for s in t.steps { out.push(if s.all.count > 0.0 { .Some(s.all.amount / s.all.count) } else { .None }) }
+    out
+}

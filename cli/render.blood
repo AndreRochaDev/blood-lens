@@ -136,3 +136,39 @@ fn put_span(mut out: str, look: Look, spans: [lens.store.SpanRow], i: u64, depth
 
 /// Where a time falls on the bar, without overflowing for spans that last years.
 fn scaled(ns: u64, whole: u64) -> u64 { std.num.min((ns.to_f64() / whole.to_f64() * BAR.to_f64()).to_u64(), BAR) }
+
+/// Three digits that count, and a letter for thousands, millions and so on.
+fn short(value: f64) -> str {
+    let size = value.abs()
+    let (scaled, letter) = if size >= 1e12 { (value / 1e12, "T") } else if size >= 1e9 { (value / 1e9, "G") } else if size >= 1e6 { (value / 1e6, "M") } else if size >= 1e4 { (value / 1e3, "k") } else { (value, "") }
+    let rest = scaled.abs()
+    let digits: u64 = if rest >= 100.0 || rest == rest.floor() { 0 } else if rest >= 10.0 { 1 } else if rest >= 0.1 { 2 } else { 4 }
+    "${std.text.fmt_f64_fixed(scaled, digits)}$letter"
+}
+
+/// A value with its unit. OpenTelemetry writes "s", "By", "1" for none, and "{request}" for things.
+fn quantity(value: f64, unit: str, per_second: bool) -> str {
+    let each = if per_second { "/s" } else { "" }
+    let second: f64 = match unit { "s" => 1e9, "ms" => 1e6, "us" | "\u{b5}s" => 1e3, "ns" => 1.0, "min" => 6e10, "h" => 3.6e12, _ => 0.0 }
+    if second > 0.0 && !per_second && value >= 0.0 { return if value == 0.0 { "0" } else { duration((value * second).to_u64()) } }
+    if unit == "By" { return "${short(value)}B$each" }
+    if unit == "" || unit == "1" || (unit.starts_with("{") && unit.ends_with("}")) { return "${short(value)}$each" }
+    "${short(value)} $unit$each"
+}
+
+const HEIGHTS: str = "▁▂▃▄▅▆▇█"
+
+/// The values as bars of text, with blanks where nothing is known.
+fn small_line(values: [Option<f64>]) -> str {
+    let (low, high) = (0.0f64, 0.0f64)
+    for v in values { if v is .Some(x) { low = std.num.min(low, x); high = std.num.max(high, x) } }
+    let out = ""
+    for v in values {
+        if v is .Some(x) {
+            let height = if high > low { ((x - low) / (high - low) * 7.0).round().to_u64() } else { 0 }
+            // Each of these characters takes three bytes.
+            out.push(HEIGHTS[height * 3..height * 3 + 3])
+        } else { out.push(" ") }
+    }
+    out
+}

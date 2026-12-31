@@ -89,9 +89,13 @@ pub struct Group {
     pub resource: Resource = Resource {}
     pub logs: Vec<Log> = []
     pub spans: Vec<Span> = []
+    pub metrics: Vec<Metric> = []
 }
 
-/// One decoded request or read. `rejected` counts records dropped for invalid IDs.
+pub fn Group.is_empty(g: Group) -> bool { g.logs.is_empty() && g.spans.is_empty() && g.metrics.is_empty() }
+
+/// One decoded request or read. `rejected` counts logs and spans dropped for an invalid ID, and
+/// points of metrics without a name.
 @derive(Eq, Show, std.Default)
 pub struct Batch {
     pub groups: Vec<Group> = []
@@ -100,7 +104,10 @@ pub struct Batch {
 
 pub fn Batch.len(b: Batch) -> u64 {
     let n: u64 = 0
-    for g in b.groups { n += g.logs.len() + g.spans.len() }
+    for g in b.groups {
+        n += g.logs.len() + g.spans.len()
+        for m in g.metrics { n += m.points.len() }
+    }
     n
 }
 
@@ -111,6 +118,7 @@ pub fn Batch.weight(b: Batch) -> u64 {
         n += 256 + g.resource.attributes.len()
         for l in g.logs { n += 256 + l.body.len() + l.attributes.len() }
         for s in g.spans { n += 384 + s.name.len() + s.attributes.len() + s.events.len() + s.links.len() }
+        for m in g.metrics { n += m.weight() }
     }
     n
 }

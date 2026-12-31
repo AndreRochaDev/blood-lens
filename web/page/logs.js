@@ -228,8 +228,8 @@ class LogPane {
   drawEmpty() {
     this.empty.hidden = this.rows.length > 0 || !this.cursor;
     if (this.empty.hidden) return;
-    if (services.length) {
-      this.empty.replaceChildren(el("h2", { textContent: "No logs match" }), el("p", { textContent: "New ones that match appear here as they arrive." }),
+    if (services.length || info.saved) {
+      this.empty.replaceChildren(el("h2", { textContent: "No logs match" }), info.saved ? "" : el("p", { textContent: "New ones that match appear here as they arrive." }),
         button("Clear search", () => { if (range) setRange(null); this.search(""); }));
       return;
     }

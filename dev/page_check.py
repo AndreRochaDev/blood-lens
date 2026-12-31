@@ -26,8 +26,11 @@ def attributes(d):
     return [{"key": k, "value": value(v)} for k, v in d.items()]
 
 
+KINDS = {"logs": ("resourceLogs", "scopeLogs", "logRecords"), "traces": ("resourceSpans", "scopeSpans", "spans"), "metrics": ("resourceMetrics", "scopeMetrics", "metrics")}
+
+
 def post(kind, service, records):
-    outer, inner, items = ("resourceLogs", "scopeLogs", "logRecords") if kind == "logs" else ("resourceSpans", "scopeSpans", "spans")
+    outer, inner, items = KINDS[kind]
     body = {outer: [{"resource": {"attributes": attributes({"service.name": service, "host.name": "box"})}, inner: [{items: records}]}]}
     request = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/{kind}", json.dumps(body).encode(), {"Content-Type": "application/json"})
     for _ in range(100):
@@ -306,16 +309,61 @@ with sync_playwright() as play:
     }""")
     check("a list that was shortened starts with a log", "id" in first, first)
 
+    # --- Metrics ---
+    page = open_page("?metrics=")
+    check("an empty list of metrics says how to fill it", "No metrics yet" in page.inner_text(".empty"), page.inner_text("body"))
+    slow, base = "5" * 32, time.time_ns() - 300 * 10**9
+    post("traces", "shop", [span(slow, "5" * 16, "", "GET /slow", base, 290_000, 900)])
+
+    def at(second, **more):
+        return {"startTimeUnixNano": str(base), "timeUnixNano": str(base + second * 10**9), **more}
+
+    def took(second, fast, late):
+        return at(second, count=str(fast + late), sum=fast * .05 + late * .9, explicitBounds=[.1, .5, 1], bucketCounts=[str(fast), "0", str(late), "0"], attributes=attributes({"route": "/a"}),
+                  exemplars=[{"timeUnixNano": str(base + 290 * 10**9), "asDouble": .9, "traceId": slow, "spanId": "5" * 16}] if late else [])
+    post("metrics", "shop", [
+        {"name": "requests", "unit": "{request}", "sum": {"aggregationTemporality": 2, "isMonotonic": True, "dataPoints": [at(s, asInt=str(s * (3 if r == "/a" else 1)), attributes=attributes({"route": r, "zone": "eu"})) for s in (0, 100, 200, 300) for r in ("/a", "/b")]}},
+        {"name": "took", "unit": "s", "description": "How long <b>requests</b> take", "histogram": {"aggregationTemporality": 2, "dataPoints": [took(0, 0, 0), took(150, 100, 0), took(300, 200, 100)]}},
+        {"name": "memory", "unit": "By", "gauge": {"dataPoints": [at(300, asInt="250000000")]}}])
+    post("metrics", "other", [{"name": "many", "gauge": {"dataPoints": [at(300, asInt=str(i), attributes=attributes({"n": i})) for i in range(12)]}}])
+    check("metrics appear without a reload", wait(page, f"{SHOWN}.includes('250 MB')", 8), page.evaluate(SHOWN))
+    check("with how fast they grow and how large they are", all(t in page.evaluate(SHOWN) for t in ("4/s", "2 series", "95th percentile")), page.evaluate(SHOWN))
+    search(page, "service:shop MEM")
+    check("metrics are found by service and name", page.evaluate(f"{ROWS}.length") == 1 and "memory" in page.evaluate(SHOWN), page.evaluate(SHOWN))
+    search(page, "")
+    page.locator(".metrics .row", has_text="took").click()
+    check("a click opens one metric", wait(page, "document.querySelectorAll('.metric .line').length === 4"), page.inner_text(".pane"))
+    check("with its text as text", "How long <b>requests</b> take" in page.inner_text(".about"))
+    chart = page.locator(".lines svg").first
+    chart.focus()
+    page.keyboard.press("ArrowLeft")
+    check("the arrow keys read a chart", "99% take less" in page.inner_text("#tip") and "ms" in page.inner_text("#tip"), page.inner_text("#tip"))
+    shot(page, "metric")
+    page.locator(".example").first.click()
+    check("an example opens its trace", wait(page, "document.querySelector('.trace')?.innerText.includes('GET /slow')"), page.inner_text(".pane"))
+    page.go_back()
+    check("and back leads to the metric again", wait(page, "document.querySelectorAll('.metric .line').length === 4"), page.inner_text(".pane"))
+    page = open_page("?metric=service:shop requests")
+    check("lines are named by what tells them apart", page.locator(".lines .legend").nth(1).inner_text().split() == ["route=/a", "route=/b"] and "zone=eu" in page.inner_text(".facts"), page.inner_text(".pane"))
+    before = page.evaluate("[...panes[0].slots].join('|')")
+    post("metrics", "shop", [{"name": "requests", "unit": "{request}", "sum": {"aggregationTemporality": 2, "isMonotonic": True, "dataPoints": [at(310, asInt="90000", attributes=attributes({"route": "/b", "zone": "eu"}))]}}])
+    check("a line keeps its colour when another one grows past it", wait(page, "document.querySelector('.metric tbody').innerText.trim().startsWith('route=/b')", 9) and sorted(page.evaluate("[...panes[0].slots].join('|')").split("|")) == sorted(before.split("|")), page.inner_text(".pane"))
+    page = open_page("?metric=service:other many")
+    check("only the first eight lines are drawn, all are listed", page.locator(".metric .legend .of-key").count() == 8 and page.locator(".metric tbody tr").count() == 12, page.inner_text(".pane"))
+    check("a metric without values in this time says so", "no values" in open_page("?metric=service:shop nothing").inner_text(".facts"))
+    small = open_page("?metric=service:shop took", width=390, height=700)
+    check("metrics fit on a phone", small.evaluate("document.documentElement.scrollWidth <= innerWidth && document.querySelector('.metric-body').scrollWidth <= document.querySelector('.metric-body').clientWidth"))
+
     # --- Small screens, dark colours, the keyboard ---
     small = open_page("?logs=service:shop", width=390, height=700, color_scheme="dark")
     check("a phone shows no sideways scrollbar", small.evaluate("document.documentElement.scrollWidth <= innerWidth"), small.evaluate("document.documentElement.scrollWidth"))
     shot(small, "phone")
     page = open_page("?logs=service:shop")
+    wait(page, f"{ROWS}.length > 3")
     page.locator(".scroll").focus()
     page.keyboard.press("ArrowUp")
     page.keyboard.press("ArrowUp")
-    page.wait_for_timeout(300)
-    check("arrow keys walk through the details", page.locator(".row[aria-selected=true]").count() == 1 and not page.locator("#details").is_hidden())
+    check("arrow keys walk through the details", wait(page, "document.querySelectorAll('.row[aria-selected=true]').length === 1 && !document.getElementById('details').hidden"), page.inner_text("body")[:300])
     check("the bars make room for the details", page.evaluate("(() => { const right = document.querySelector('.plot').getBoundingClientRect().right + 1; return [...document.querySelectorAll('.plot > div:not([hidden])')].every(b => b.getBoundingClientRect().right <= right); })()"))
     page.keyboard.press("/")
     check("/ leads to the search", page.evaluate("document.activeElement.matches('.bar input')"))
@@ -328,13 +376,29 @@ with sync_playwright() as play:
     check("and when it can again", wait(page, "['Live', 'Paused'].includes(document.getElementById('status').innerText)", 8), page.inner_text("#status"))
 
     # --- Another run ---
-    check("no errors in the browser's console", [t for t in troubles if "400" not in t] == [], troubles)
+    with page.expect_download() as download:
+        page.click("#save")
+    saved = os.path.join(tempfile.mkdtemp(), "saved.sqlite")
+    download.value.save_as(saved)
+    check("the session is saved as a file", download.value.suggested_filename.endswith(".sqlite") and open(saved, "rb").read(15) == b"SQLite format 3", download.value.suggested_filename)
+    check("no errors in the browser's console", [t for t in troubles if "400" not in t and "404" not in t] == [], troubles)
     lens.stop()
     check("the page says when blood-lens is gone", wait(page, "document.getElementById('status').innerText.startsWith('Not connected')", 8), page.inner_text("#status"))
     lens = Lens()
     post("logs", "shop", [log("a new life")])
     check("and continues with the next run", wait(page, f"{SHOWN}.includes('a new life') && document.getElementById('status').innerText !== 'Not connected. Is blood-lens running?'", 15), page.evaluate(SHOWN))
     lens.stop()
+
+    # --- A saved session ---
+    old = subprocess.Popen([BINARY, "open", saved, "--ui-port", str(PORT + 1)], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    page = open_page()
+    check("a saved session shows its logs and its name", wait(page, f"{ROWS}.length > 3 && document.getElementById('status').innerText === 'Saved: saved.sqlite'"), page.inner_text("body")[:300])
+    check("and offers nothing that only makes sense live", page.is_hidden("#save") and page.locator("#time option").count() == 2, page.inner_text("header"))
+    if SHOTS:
+        page.screenshot(path=f"{SHOTS}/saved.png")
+    old.send_signal(signal.SIGINT)
+    check("it ends with Ctrl-C", old.wait(10) == 0)
 
     # --- A command that ends while somebody watches ---
     for context in browser.contexts:

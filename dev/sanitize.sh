@@ -22,10 +22,14 @@ check() { # NAME COMMAND...
   fi
 }
 
+slow=()
+while read -r name; do slow+=("--timeout=lens.store.$name=900"); done < <(sed -n 's/^test "\(a power cut .*\)" .*/\1/p' store/crash_tests.blood)
+
 for sanitizer in asan tsan; do
-  for package in core store ingest web tui cli; do
-    # The power-cut tests repeat a run for every write, which takes minutes here.
-    check "$sanitizer tests of $package" blood test "--$sanitizer" "$package" --timeout 900
+  for package in core store ingest agent web tui cli log; do
+    # The power-cut tests repeat a run for every write, which takes minutes here. They have a limit
+    # of their own, which only a limit by name overrides.
+    check "$sanitizer tests of $package" blood test "--$sanitizer" "$package" --timeout 900 "${slow[@]}"
   done
 
   check "$sanitizer build" blood build "--$sanitizer" lens.cli.main -o "$out/blood-lens"
