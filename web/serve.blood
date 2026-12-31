@@ -1,0 +1,45 @@
+namespace lens.web
+
+/// Searches that run at the same time, and those that may wait for their turn.
+const SEARCHES: u64 = 2
+const WAITING_SEARCHES: u64 = 16
+
+/// What the page's server and the rest of the program tell each other.
+pub struct Link {
+    /// Set this to end the server.
+    pub stop: std.sync.Atomic<bool>
+    /// How many pages are open now.
+    pub pages: std.sync.Atomic<u64>
+}
+
+pub fn Link.new() -> Link { Link { stop: std.sync.Atomic.new(false), pages: std.sync.Atomic.new(0u64) } }
+
+layer Ticker.Until(link: Link): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if link.stop.load(.Acquire) { .Stop } else { .Continue } }
+}
+
+/// Serves the page on `listener`, reading the database at `path`, until `link.stop` is set.
+/// `receiver` is the address that programs send OpenTelemetry to.
+pub fn serve(listener: std.os.Fd, path: str, receiver: str, link: Link) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+} fails { std.sys.IoError, std.os.Errno, http.RouteConflict, http.WorkerLimitExceeded } {
+    let run = std.enc.hex_str(std.sys.Random.bytes(8)?)
+    let options = http.ServeOptions { tick_ms: .Some(100), drain_ms: 300 }
+    provide { http.SseHub.Memory(http.SseHubConfig {}), Follows.Queue(MAX_PAGES * 4) } {
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WAITING_SEARCHES }, workers: SEARCHES })?
+        defer pool.release()
+        provide { WorkerHandler.Search(path, run), Exchange.Web(path, run, receiver), Ticker.Until(link) } {
+            scope {
+                let follower = fork { run_follower(path, run, link) }
+                let workers = fork { pool.run() }
+                defer {
+                    pool.close()
+                    Follows.close()
+                    std.tasks.Task.join_ok(move workers)
+                    std.tasks.Task.join_ok(move follower)
+                }
+                provide { http.WorkerLane.FromPool(pool), http.PipeLane.None } { http.serve_exchange_on(listener, options)? }
+            }
+        }
+    }
+}

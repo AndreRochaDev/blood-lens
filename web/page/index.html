@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blood-lens</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='%23dc3c3d' stroke-width='3'/%3E%3Ccircle cx='8' cy='8' r='2' fill='%23dc3c3d'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/base.js"></script>
+<script src="/assets/logs.js" defer></script>
+<script src="/assets/traces.js" defer></script>
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header>
+  <strong>blood-lens</strong>
+  <button id="status" type="button"></button>
+  <label>Time <select id="time">
+    <option value="">All</option><option value="5">Last 5 minutes</option><option value="15">Last 15 minutes</option>
+    <option value="60">Last hour</option><option value="1440">Last day</option><option value="range" hidden></option>
+  </select></label>
+  <button id="sync" type="button" aria-pressed="false" title="Scroll all panes to the same time" hidden>Same time</button>
+  <button id="split" type="button">Split</button>
+  <button id="theme" type="button">Theme</button>
+</header>
+<nav aria-label="Services">
+  <input id="find-service" type="search" placeholder="Find a service" aria-label="Find a service" hidden>
+  <ul id="services"></ul>
+</nav>
+<main id="panes"></main>
+<aside id="details" aria-label="Details" hidden></aside>
+<div id="tip" role="tooltip" hidden></div>
+<noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

@@ -1,0 +1,109 @@
+namespace lens.web
+
+fn stored(count: u64) -> lens.core.Batch {
+    let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
+    for i in 0..count { group.logs.push(lens.core.Log { time_ns: 1_767_000_000_000_000_000 + i, observed_ns: 0, severity: if i % 2 == 0 { 17 } else { 9 }, body: "line $i" }) }
+    lens.core.Batch { groups: [move group] }
+}
+
+/// Asks as `http://localhost`.
+fn get(server: http.TestServer, target: str) -> http.TestRes needs { http.Exchange } { server.call(http.TestReq.get(target)) }
+
+fn from_site(server: http.TestServer, target: str, site: str, mode: str) -> u16 needs { http.Exchange } {
+    server.call(http.TestReq.get(target).header("Sec-Fetch-Site", site).header("Sec-Fetch-Mode", mode)).status
+}
+
+fn body(r: http.TestRes) -> str { std.text.from_utf8_lossy(r.body) }
+
+test "the page answers this machine and nobody else" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", "http://127.0.0.1:4318") } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let _ = disk.write([stored(3)])?
+        let server = http.TestServer.new()?
+        for name in ["127.0.0.1:4319", "localhost", "LOCALHOST:80", "[::1]:4319"] { assert server.call(http.TestReq.get("/").host(name)).status == 200 }
+        // Names that an attacker can point at this machine.
+        for name in ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example:4319", "10.0.0.1"] { assert server.call(http.TestReq.get("/api/v1/logs").host(name)).status == 403 }
+        for name in ["", "[::1].evil.example", "[::1", "localhost:80.evil.example", "localhostess", "localhosé"] { assert !is_local_host(name) }
+        assert from_site(server, "/api/v1/logs", "cross-site", "no-cors") == 403
+        assert from_site(server, "/", "cross-site", "navigate") == 200
+        assert from_site(server, "/api/v1/logs", "same-origin", "cors") == 200
+        let page = get(server, "/")
+        assert page.headers.contains(("Content-Security-Policy", POLICY.clone()))
+        assert body(page).contains("/assets/app.js")
+        for name in ["app.css", "base.js", "logs.js", "traces.js", "app.js"] { assert get(server, "/assets/$name").status == 200 }
+        assert get(server, "/assets/secrets").status == 404
+        assert server.call(http.TestReq.post("/api/v1/logs")).status == 405
+    }
+}
+
+test "the API finds logs and explains mistakes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/t.db", "run", "http://127.0.0.1:4318") } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let _ = disk.write([stored(5)])?
+        let server = http.TestServer.new()?
+        let first = body(get(server, "/api/v1/logs?q=level%3E%3Derror&limit=2"))
+        assert first.starts_with("{\"cursor\":\"run-5\",\"more\":true,\"rows\":[{\"id\":5,")
+        let rest = body(get(server, "/api/v1/logs?q=level%3E%3Derror&limit=2&before=3"))
+        assert rest.starts_with("{\"cursor\":\"run-5\",\"more\":false,\"rows\":[{\"id\":1,")
+        assert body(get(server, "/api/v1/logs?after=2&before=4")).contains("\"rows\":[{\"id\":3,")
+        assert body(get(server, "/api/v1/logs/2")).contains("\"body\":\"line 1\"")
+        assert get(server, "/api/v1/logs/77").status == 404
+        assert get(server, "/api/v1/logs/x").status == 400
+        let bad = get(server, "/api/v1/logs?q=a%20(b")
+        assert bad.status == 400 && body(bad) == "{\"error\":\"this ( is never closed\",\"at\":2}"
+        assert body(get(server, "/api/v1/histogram")).contains("\"bars\":[[1767000000,3,0,2]]")
+        assert body(get(server, "/api/v1/traces")) == "[]"
+        assert get(server, "/api/v1/traces/00").status == 400
+        assert get(server, "/api/v1/traces/5b8efff798038103d269b633813fc60c").status == 404
+        assert get(server, "/api/v1/stream/logs?q=(").status == 400
+        assert get(server, "/api/v1/stream/logs?q=a&q=b&q=c&q=d&q=e").status == 400
+    }
+}
+
+test "a missing database is reported, not a crash" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Follows.Queue(4), http.SseHub.None, Exchange.Web("/none.db", "run", "") } {
+        assert get(http.TestServer.new()?, "/api/v1/services").status == 503
+    }
+}
+
+test "a place in the log counts only for the run it came from" {
+    assert place("ab", "ab-17") == .Some(17)
+    assert place("ab", "cd-17") == .None && place("ab", "ab-") == .None && place("ab", "") == .None && place("ab", "17") == .None
+}
+
+test "a page gets every log once, in order, and loses none while it is slow" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1 }) } {
+        let disk = lens.store.Disk.open("/t.db")?
+        defer lens.store.Disk.close(move disk)
+        let r = lens.store.Reader.open("/t.db")?
+        defer lens.store.Reader.close(move r)
+        let conn = http.ConnId { slot: 7, gen: 1 }
+        assert http.SseHub.subscribe(conn, topic(conn))
+        let page = Follower { conn, filters: [lens.core.Filter.parse("level>=error")?, lens.core.Filter.parse("nothing")?], after: .None }
+        let _ = disk.write([stored(2)])?
+        send_news(mut r, "run", mut page, r.newest_id()?)?
+        let frames = http.SseHub.drain_pending()
+        assert frames.len() == 1 && frames[0].frame.event == "reset" && frames[0].frame.id == "run-2"
+        let _ = disk.write([stored(3)])?
+        send_news(mut r, "run", mut page, r.newest_id()?)?
+        assert page.after == .Some(5)
+        // The page has not read that yet, so there is no room for more. Its place stays.
+        let _ = disk.write([stored(1)])?
+        send_news(mut r, "run", mut page, r.newest_id()?)?
+        assert page.after == .Some(5)
+        let one = http.SseHub.drain_pending()
+        assert one.len() == 1 && one[0].frame.id == "run-5"
+        assert one[0].frame.data.starts_with("{\"panes\":[{\"skipped\":false,\"rows\":[{\"id\":3,")
+        assert one[0].frame.data.contains("},{\"id\":5,") && one[0].frame.data.ends_with("},{\"skipped\":false,\"rows\":[]}]}")
+        send_news(mut r, "run", mut page, r.newest_id()?)?
+        let two = http.SseHub.drain_pending()
+        assert page.after == .Some(6) && two.len() == 1 && two[0].frame.data.contains("\"id\":6,")
+        // Logs that match nothing move its place without a message.
+        page.filters.clear()
+        let _ = disk.write([stored(1)])?
+        send_news(mut r, "run", mut page, r.newest_id()?)?
+        assert page.after == .Some(7) && http.SseHub.drain_pending().is_empty()
+    }
+}

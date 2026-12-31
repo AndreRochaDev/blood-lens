@@ -1,0 +1,56 @@
+namespace sdks
+
+const BATCH: u64 = 500
+
+struct Made { spans: Vec<otel.SpanData>, logs: otel.ExportLogsRequest }
+
+/// The spans and logs with the numbers from `from`, one log in each span.
+fn make(mut tracer: otel.Tracer, resource: otel.Resource, from: u64) -> Made needs { std.sys.Clock } {
+    let spans: Vec<otel.SpanData> = []
+    let records: Vec<otel.LogRecord> = []
+    for i in from..from + BATCH {
+        let bad = i % 100 == 0
+        let span = tracer.start_now("GET /item/${i % 10}", .Server, .None)
+        span.set_int("item.id", i.to_i64())
+        if bad { span.set_status(.Error("not found")) }
+        let context = span.context.clone()
+        records.push(otel.LogRecord {
+            time_unix_nano: std.sys.Clock.wall().ns.to_u64(), severity_number: if bad { .Error } else { .Info }, body: .Some(.Str("item $i shown"))
+            trace_id: .Some(context.span.trace_id), span_id: .Some(context.span.span_id)
+        })
+        if span.finish_now() is .Some(done) { spans.push(move done) }
+    }
+    Made { spans, logs: otel.ExportLogsRequest { resource_logs: [otel.ResourceLogs { resource: resource.clone(), scope_logs: [otel.ScopeLogs { log_records: move records }] }] } }
+}
+
+fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("SDK: $what") }
+
+/// Usage: send COUNT
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.ClientFetch(otel.http.Config { endpoint: .Base("http://127.0.0.1:4318") }.client_fetch_config()) } {
+        let count = std.num.parse_u64(std.sys.Env.arg(0) ?? "") ?? { say("usage: send COUNT"); return 2 }
+        try {
+            let tracer = otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new("shop", "1") })?
+            let over_http = otel.http.Exporter.new(otel.http.Config { endpoint: .Base("http://127.0.0.1:4318"), compression: .Gzip })
+            let over_grpc = otel.grpc.Exporter.new(otel.grpc.Config { compression: .Gzip })
+            let channel = grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", 4317)?.with_private_ips())?
+            defer grpc.Channel.close(move channel)
+            for part in 0..count / BATCH {
+                let resource = otel.Resource.with_service_name("blood-http")
+                let made = make(mut tracer, resource, part * BATCH)
+                let _ = over_http.export_spans(resource, made.spans)?
+                let _ = over_http.export_logs(made.logs)?
+                let resource = otel.Resource.with_service_name("blood-grpc")
+                let made = make(mut tracer, resource, part * BATCH)
+                let _ = over_grpc.export_spans(mut channel, resource, made.spans)?
+                let _ = over_grpc.export_logs(mut channel, made.logs)?
+            }
+            0u8
+        } catch {
+            grpc.Status { message, .. } => { say(message); 1 }
+            otel.http.Error.Transport { message, .. } => { say(message); 1 }
+            otel.Error.Encode { detail } => { say(detail); 1 }
+            _ => { say("cannot start"); 1 }
+        }
+    }
+}

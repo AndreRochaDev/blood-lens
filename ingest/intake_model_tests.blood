@@ -1,0 +1,170 @@
+/// Proves the design of the intake queue, in every order in which its steps can happen: every batch
+/// that was accepted is stored, the limits hold, and nobody waits forever, also while it closes.
+///
+/// The steps are those of `offer`, `put` and `take` in `Intake.Queue`, and of `run_writer`.
+namespace lens.ingest.intake_model_tests
+
+const SLOTS: u64 = 2
+const ROOM: u8 = 3
+const ROUNDS: u8 = 2
+
+/// One mistake each, to see that the proof would notice.
+@derive(Eq, Copy)
+enum Mistake { None, KeepsRoomWhenRefused, KeepsRoomWhenTaken, WriterStopsAtClose, WaitsForTooMuch }
+
+@derive(Eq, Ord, Hash, Copy)
+enum At { Ready, HasRoom }
+
+/// Something that sends batches of one size. A receiver gives up when there is no room, a pipe waits.
+@derive(Eq, Ord, Hash, Copy)
+struct Sender { waits: bool, size: u8, at: At = .Ready, sent: u8 = 0 }
+
+@derive(Eq, Ord, Hash)
+struct World {
+    senders: Vec<Sender>
+    queue: Vec<u8> = []
+    free: u8 = ROOM
+    closed: bool = false
+    done: bool = false
+    accepted: u8 = 0
+    stored: u8 = 0
+}
+
+@derive(Eq, Ord, Hash, Copy)
+enum Act { Room { who: u64 }, Send { who: u64 }, Take, Close, Stop }
+
+@derive(Eq, Copy)
+enum Wish { Finished }
+
+@derive(Eq, Copy)
+enum Law { Sender { who: u64 }, Writer }
+
+@derive(Copy)
+struct Queueing { mistake: Mistake }
+
+/// What a batch takes of the room. One that is larger than all of it waits for an empty queue.
+fn share(m: Queueing, size: u8) -> u8 { if m.mistake is .WaitsForTooMuch { size } else { std.num.min(size, ROOM) } }
+
+impl verify.Named<Act> for Queueing {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Room { who } => "sender $who asks for room"
+            .Send { who } => "sender $who sends"
+            .Take => "take"
+            .Close => "close"
+            .Stop => "the writer stops"
+        }
+    }
+}
+
+impl verify.Model<World, Act> for Queueing {
+    fn init(_m: Self, mut out: Vec<World>) {
+        for a: u8 in 1..=ROOM + 1 {
+            for b: u8 in 1..=ROOM + 1 {
+                for c: u8 in 1..=ROOM + 1 {
+                    out.push(World { senders: [Sender { waits: true, size: a }, Sender { waits: true, size: b }, Sender { waits: false, size: c }] })
+                }
+            }
+        }
+    }
+
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        for who in 0..w.senders.len() {
+            let s = w.senders[who]
+            if s.at is .Ready && s.sent < ROUNDS && (!s.waits || w.free >= share(m, s.size)) { out.push(.Room { who }) }
+            // Sending to a full queue waits, unless it is closed.
+            if s.at is .HasRoom && (!s.waits || w.closed || w.queue.len() < SLOTS) { out.push(.Send { who }) }
+        }
+        if !w.done && !w.queue.is_empty() { out.push(.Take) }
+        if !w.closed { out.push(.Close) }
+        // The queue says that it is closed only once it is empty.
+        if !w.done && w.closed && (w.queue.is_empty() || m.mistake is .WriterStopsAtClose) { out.push(.Stop) }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Room { who } => {
+                let need = share(m, w.senders[who].size)
+                if w.free >= need {
+                    next.free -= need
+                    next.senders[who].at = .HasRoom
+                } else {
+                    next.senders[who].sent += 1
+                }
+            }
+            .Send { who } => {
+                let size = w.senders[who].size
+                next.senders[who].at = .Ready
+                next.senders[who].sent += 1
+                if !w.closed && w.queue.len() < SLOTS {
+                    next.queue.push(size)
+                    next.accepted += 1
+                } else if !(m.mistake is .KeepsRoomWhenRefused) {
+                    next.free += share(m, size)
+                }
+            }
+            .Take => {
+                let size = next.queue.remove(0) ?? return .None
+                if !(m.mistake is .KeepsRoomWhenTaken) { next.free += share(m, size) }
+                next.stored += 1
+            }
+            .Close => next.closed = true
+            .Stop => next.done = true
+        }
+        .Some(move next)
+    }
+
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let held = w.free
+        for s in w.senders { if s.at is .HasRoom { held += share(m, s.size) } }
+        for size in w.queue { held += share(m, size) }
+        if held != ROOM { broken.push(verify.FailureId.invariant("room", .Custom("does not add up"))) }
+        if w.queue.len() > SLOTS { broken.push(verify.FailureId.invariant("queue", .Custom("too long"))) }
+        if w.done && w.accepted != w.stored { broken.push(verify.FailureId.invariant("writer", .Custom("left a batch"))) }
+    }
+}
+
+impl verify.Temporal<World, Act, Wish, Law> for Queueing {
+    fn holds(_m: Self, _p: Wish, w: World) -> bool { (w.done || !w.closed) && w.accepted == w.stored && w.senders.all(|s| s.sent == ROUNDS) }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Room { who } => .Some(.Sender { who })
+            .Send { who } => .Some(.Sender { who })
+            .Take => .Some(.Writer)
+            .Stop => .Some(.Writer)
+            .Close => .None
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Writer => 0, .Sender { who } => 1 + who.to_u8() } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.EventuallyAlways { pred: .Finished })
+        fair.push(.Weak { law: .Writer })
+        for who in 0..3 { fair.push(.Weak { law: .Sender { who } }) }
+    }
+}
+
+test "in every order of events, the queue stores what it accepted and nobody waits forever" {
+    let spec = verify.spec<Queueing, World, Act>(Queueing { mistake: .None })
+    let space = spec.explore(.{ name: "intake" })
+    assert space.states_len() > 10_000
+    spec.liveness<Queueing, World, Act, Wish, Law>(space, .{ name: "intake" })
+}
+
+fn found(mistake: Mistake) -> verify.Proof<Act> { verify.spec<Queueing, World, Act>(Queueing { mistake }).try_explore(.{ name: "intake" }).verdict }
+
+fn waits(mistake: Mistake) -> verify.Proof<Act> {
+    let spec = verify.spec<Queueing, World, Act>(Queueing { mistake })
+    let space = spec.try_explore(.{ name: "intake" }).space
+    let proof: verify.Proof<Act> = spec.try_liveness<Queueing, World, Act, Wish, Law, verify.Exact<Queueing, World>>(space, .{ name: "intake" })
+    proof
+}
+
+test "the proof of the queue notices each mistake" {
+    verify.assert_all_break([
+        verify.breaks("keeps room when refused", found(.KeepsRoomWhenRefused), kind: .Some(.Custom("does not add up")))
+        verify.breaks("keeps room when taken", found(.KeepsRoomWhenTaken), kind: .Some(.Custom("does not add up")))
+        verify.breaks("the writer stops at close", found(.WriterStopsAtClose), kind: .Some(.Custom("left a batch")))
+        verify.breaks("waits for too much", waits(.WaitsForTooMuch), kind: .Some(.Liveness))
+    ])
+}

@@ -1,6 +1,7 @@
 /// Reads logs from standard input or from a command that this program starts.
 namespace lens.ingest
 
+/// The most that one read takes. After it, others get their turn.
 const CHUNK: u64 = 65_536
 
 fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }

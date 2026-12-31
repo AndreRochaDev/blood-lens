@@ -1,0 +1,94 @@
+/// Stored telemetry as JSON, for the command line, the page and MCP.
+namespace lens.store
+
+fn put_time(mut out: str, ns: u64) {
+    out.push("\"")
+    out.push(std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ns, 9_223_372_036_854_775_807).to_i64() }))
+    out.push("\"")
+}
+
+/// The longest prefix of `text` that fits in `max` bytes without splitting a character.
+fn prefix(text: str, max: u64) -> view str from { text } {
+    if text.len() <= max { return text }
+    let end = max
+    while !text.is_char_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+/// Appends one log as a JSON object on one line. A body longer than `max_text` bytes is cut and
+/// attributes longer than that are left out, and then the object has `"cut":true`.
+pub fn Row.put_json(row: Row, mut out: str, max_text: u64) {
+    let l = row.log
+    out.push("{\"id\":${row.id},\"time\":")
+    put_time(mut out, l.time_ns)
+    out.push(",\"severity\":\"${lens.core.severity_name(l.severity)}\",\"service\":")
+    out.push(std.json.encode(row.service))
+    out.push(",\"body\":")
+    out.push(std.json.encode(prefix(l.body, max_text)))
+    if !l.trace.is_none() { out.push(",\"trace_id\":\"${l.trace.to_hex()}\"") }
+    if !l.span.is_none() { out.push(",\"span_id\":\"${l.span.to_hex()}\"") }
+    out.push(",\"attributes\":")
+    out.push(if l.attributes.len() <= max_text { l.attributes } else { "{}" })
+    if l.body.len() > max_text || l.attributes.len() > max_text { out.push(",\"cut\":true") }
+    out.push("}")
+}
+
+/// Appends one log with everything known about it.
+pub fn LogDetail.put_json(d: LogDetail, mut out: str) {
+    out.push("{\"log\":")
+    d.row.put_json(mut out, std.u64.MAX)
+    out.push(",\"observed\":")
+    put_time(mut out, d.row.log.observed_ns)
+    out.push(",\"severity_text\":${std.json.encode(d.row.log.severity_text)},\"source\":\"${match d.row.log.source { .Otlp => "otlp", .Pipe => "pipe", .Wrap => "wrap" }}\"")
+    out.push(",\"resource\":${d.resource}}")
+}
+
+pub fn put_services_json(mut out: str, rows: [ServiceRow]) {
+    out.push("[")
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"service\":${std.json.encode(r.service)},\"rank\":${r.rank},\"logs\":${r.logs},\"error_logs\":${r.error_logs},\"spans\":${r.spans},\"error_spans\":${r.error_spans},\"last_seen\":")
+        put_time(mut out, r.last_ns)
+        out.push("}")
+    }
+    out.push("]")
+}
+
+pub fn TraceRow.put_json(t: TraceRow, mut out: str) {
+    out.push("{\"trace_id\":\"${t.trace.to_hex()}\",\"name\":${std.json.encode(t.root_name)},\"service\":${std.json.encode(t.service)},\"start\":")
+    put_time(mut out, t.start_ns)
+    out.push(",\"duration_ns\":${t.duration_ns},\"spans\":${t.spans},\"error_spans\":${t.error_spans},\"logs\":${t.logs},\"error_logs\":${t.error_logs}}")
+}
+
+/// Beyond this many bytes a trace goes on without the attributes, events and links of its spans.
+const TRACE_BYTES: u64 = 8_388_608
+
+/// Appends a trace. Span times count from `start_ns`, since JavaScript cannot hold the full ones.
+pub fn Trace.put_json(t: Trace, mut out: str) {
+    let start = std.u64.MAX
+    for s in t.spans { start = std.num.min(start, s.span.start_ns) }
+    if t.spans.is_empty() { for l in t.logs { start = std.num.min(start, l.log.time_ns) } }
+    out.push("{\"start_ns\":\"$start\",\"start\":")
+    put_time(mut out, start)
+    out.push(",\"spans\":[")
+    let from = out.len()
+    for i in 0..t.spans.len() {
+        let s = t.spans[i].span
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":\"${s.span.to_hex()}\"")
+        if !s.parent.is_none() { out.push(",\"parent\":\"${s.parent.to_hex()}\"") }
+        out.push(",\"service\":${std.json.encode(t.spans[i].service)},\"name\":${std.json.encode(s.name)},\"scope\":${std.json.encode(s.scope)}")
+        out.push(",\"kind\":\"${match s.kind { 1 => "internal", 2 => "server", 3 => "client", 4 => "producer", 5 => "consumer", _ => "" }}\"")
+        out.push(",\"offset_ns\":${s.start_ns - start},\"duration_ns\":${s.duration_ns()},\"status\":\"${match s.status { .Unset => "", .Ok => "ok", .Error => "error" }}\"")
+        if s.status_message != "" { out.push(",\"message\":${std.json.encode(s.status_message)}") }
+        if out.len() - from < TRACE_BYTES { out.push(",\"attributes\":${s.attributes},\"events\":${s.events},\"links\":${s.links}}") }
+        else { out.push(",\"attributes\":{},\"events\":[],\"links\":[],\"cut\":true}") }
+    }
+    out.push("],\"logs\":[")
+    for i in 0..t.logs.len() {
+        if i > 0 { out.push(",") }
+        t.logs[i].put_json(mut out, 2000)
+    }
+    out.push("]}")
+}

@@ -1,6 +1,6 @@
 /// blood-lens: local OTLP and structured log dashboard.
 Workspace {
-    members: ["core", "store", "ingest", "tui", "cli", "spikes"]
+    members: ["core", "store", "ingest", "tui", "web", "cli", "spikes"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

@@ -34,8 +34,6 @@ fn put_plain(mut out: str, text: str, indent: str) {
 
 fn plain(text: str) -> str { let out = ""; put_plain(mut out, text, " "); out }
 
-fn stamp(ns: u64) -> std.time.Timestamp { std.time.Timestamp { ns: std.num.min(ns, 9_223_372_036_854_775_807).to_i64() } }
-
 /// `18:04:09.123`, with the date in front when it is not `today`.
 fn put_time(mut out: str, look: Look, ns: u64, today: std.time.Date) {
     let dt = lens.core.local_time(ns, look.offset_s)
@@ -78,16 +76,6 @@ fn put_log(mut out: str, look: Look, row: lens.store.Row, today: std.time.Date) 
         paint(mut out, look, "2", "trace:${row.log.trace.to_hex()}")
     }
     out.push("\n")
-}
-
-/// One log as JSON on one line. JSON escapes control characters itself.
-fn put_log_json(mut out: str, row: lens.store.Row) {
-    let l = row.log
-    out.push("{\"id\":${row.id},\"time\":\"${std.time.format_rfc3339(stamp(l.time_ns))}\",\"severity\":\"${lens.core.severity_name(l.severity)}\"")
-    out.push(",\"service\":${std.json.encode(row.service)},\"body\":${std.json.encode(l.body)}")
-    if !l.trace.is_none() { out.push(",\"trace_id\":\"${l.trace.to_hex()}\"") }
-    if !l.span.is_none() { out.push(",\"span_id\":\"${l.span.to_hex()}\"") }
-    out.push(",\"attributes\":${l.attributes}}\n")
 }
 
 /// Rows of text cells under headings, each column as wide as its widest cell.

@@ -102,6 +102,17 @@ fn log_row(services: Services, rows: bsqlite.RowSet, i: u64) -> Row {
     }
 }
 
+/// Runs `sql` for up to `size` rows. bsqlite refuses answers over 128 MB, so rows that are very
+/// large come in smaller pages, and `size` tells the caller.
+fn read_page(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal], mut size: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    loop {
+        match try db.query_params("$sql LIMIT $size", params) {
+            .Ok(rows) => return rows
+            .Err(e) => if e is .ResourceLimit && size > 1 { size = std.num.max(size / 8, 1) } else { fail e }
+        }
+    }
+}
+
 const FIRST_PAGE: u64 = 256
 const LAST_PAGE: u64 = 4096
 
@@ -137,12 +148,15 @@ fn Search.take(mut s: Search, q: LogQuery, rows: bsqlite.RowSet) -> bool {
 fn Search.scan(mut s: Search, mut db: bsqlite.Database, q: LogQuery, after: u64, before: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let end = std.num.min(before, 9_223_372_036_854_775_807)
     let size = FIRST_PAGE
+    let largest = LAST_PAGE
     while true {
-        let rows = db.query_params("SELECT $LOG_COLUMNS FROM logs WHERE id > $after AND id < $end${s.also} ORDER BY id DESC LIMIT $size", s.params)?
+        let asked = size
+        let rows = read_page(mut db, "SELECT $LOG_COLUMNS FROM logs WHERE id > $after AND id < $end${s.also} ORDER BY id DESC", s.params, mut size)?
+        if size < asked { largest = size }
         if s.take(q, rows) { return true }
         if rows.len() < size { return false }
         end = count_at(rows, rows.len() - 1, 0)
-        size = std.num.min(size * 2, LAST_PAGE)
+        size = std.num.min(size * 2, largest)
     }
     false
 }
@@ -163,8 +177,15 @@ fn Search.look_up(mut s: Search, mut db: bsqlite.Database, q: LogQuery, block: u
             listed += 1
         }
         if listed == 0 { continue }
-        let rows = db.query_params("SELECT $LOG_COLUMNS FROM logs WHERE id IN ($list)${s.also} ORDER BY id DESC", s.params)?
-        if s.take(q, rows) { return true }
+        let end = before
+        // One more than can be found, so that a full page means that there are more.
+        let size = FIRST_PAGE + 1
+        while true {
+            let rows = read_page(mut db, "SELECT $LOG_COLUMNS FROM logs WHERE id IN ($list) AND id < $end${s.also} ORDER BY id DESC", s.params, mut size)?
+            if s.take(q, rows) { return true }
+            if rows.len() < size { break }
+            end = count_at(rows, rows.len() - 1, 0)
+        }
     }
     false
 }
@@ -219,6 +240,29 @@ pub fn Reader.search(mut r: Reader, q: LogQuery) -> Vec<Row> needs { std.sys.Fs 
     search_logs(mut r.db, q) catch { e => fail broken(e) }
 }
 
+/// The ID of the log that arrived last, or 0.
+pub fn Reader.newest_id(mut r: Reader) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let id = try { first_int(r.db.query("SELECT max(id) FROM logs")?) } catch { e => fail broken(e) }
+    std.num.max(id, 0).to_u64()
+}
+
+/// A log with the attributes of the resource it came from, as a JSON object.
+@derive(Eq, Show)
+pub struct LogDetail { pub row: Row, pub resource: str }
+
+fn read_log(mut db: bsqlite.Database, id: u64) -> Option<LogDetail> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let services = Services.load(mut db)?
+    let rows = db.query_params("SELECT $LOG_COLUMNS FROM logs WHERE id=?1", [ns(id)])?
+    if rows.is_empty() { return .None }
+    let resource = db.query_params("SELECT attributes FROM resources WHERE id=?1", [bsqlite.OwnedVal.Int(int_at(rows, 0, 1))])?
+    .Some(LogDetail { row: log_row(services, rows, 0), resource: if resource.is_empty() { "{}" } else { text_at(resource, 0, 0) } })
+}
+
+/// `.None` when no such log was stored, or retention has deleted it.
+pub fn Reader.log(mut r: Reader, id: u64) -> Option<LogDetail> needs { std.sys.Fs } fails { StoreError } {
+    read_log(mut r.db, id) catch { e => fail broken(e) }
+}
+
 /// One line of the trace list.
 @derive(Eq, Show)
 pub struct TraceRow {
@@ -240,7 +284,12 @@ pub struct TraceQuery {
     pub service: Option<str> = .None
     pub min_duration_ns: u64 = 0
     pub errors_only: bool = false
+    /// Leaves out traces of which only logs arrived.
+    pub with_spans: bool = false
+    /// Part of the name of the root span, in any case.
+    pub name: str = ""
     pub since_ns: u64 = 0
+    pub until_ns: u64 = std.u64.MAX
     pub limit: u64 = 50
 }
 
@@ -259,12 +308,18 @@ fn list_traces(mut db: bsqlite.Database, q: TraceQuery) -> Vec<TraceRow> needs {
     let services = Services.load(mut db)?
     let also = ""
     if q.errors_only { also.push(" AND (error_spans > 0 OR error_logs > 0)") }
+    if q.with_spans { also.push(" AND spans > 0") }
     if q.service is .Some(name) {
         let ids = services.ids(name)
         if ids == "()" { return [] }
         also.push(" AND resource_id IN $ids")
     }
-    let rows = db.query_params("SELECT $TRACE_COLUMNS FROM traces WHERE start_ns >= ?1 AND end_ns - start_ns >= ?2$also ORDER BY start_ns DESC LIMIT ${q.limit}", [ns(q.since_ns), ns(q.min_duration_ns)])?
+    let params: Vec<bsqlite.OwnedVal> = [ns(q.since_ns), ns(q.min_duration_ns), ns(q.until_ns)]
+    if q.name != "" {
+        params.push(text(q.name))
+        also.push(" AND instr(lower(root_name), lower(?4)) > 0")
+    }
+    let rows = db.query_params("SELECT $TRACE_COLUMNS FROM traces WHERE start_ns >= ?1 AND end_ns - start_ns >= ?2 AND start_ns <= ?3$also ORDER BY start_ns DESC LIMIT ${q.limit}", params)?
     let out: Vec<TraceRow> = []
     for i in 0..rows.len() { out.push(trace_row(services, rows, i)) }
     out
@@ -282,9 +337,13 @@ pub struct SpanRow { pub service: str, pub span: lens.core.Span }
 @derive(Eq, Show)
 pub struct Trace { pub spans: Vec<SpanRow>, pub logs: Vec<Row> }
 
+/// The most spans of a trace that are read. No screen shows more.
+const MAX_SPANS: u64 = 20_000
+
 fn read_trace(mut db: bsqlite.Database, id: lens.core.TraceId, max_logs: u64) -> Trace needs { std.sys.Fs } fails { bsqlite.Error } {
     let services = Services.load(mut db)?
-    let rows = db.query_params("SELECT resource_id,span_id,parent_id,scope,name,kind,start_ns,end_ns,status,status_message,flags,attributes,events,links FROM spans WHERE trace_id=?1 ORDER BY start_ns", [trace_val(id)])?
+    let max_spans = MAX_SPANS
+    let rows = read_page(mut db, "SELECT resource_id,span_id,parent_id,scope,name,kind,start_ns,end_ns,status,status_message,flags,attributes,events,links FROM spans WHERE trace_id=?1 ORDER BY start_ns", [trace_val(id)], mut max_spans)?
     let spans: Vec<SpanRow> = []
     for i in 0..rows.len() {
         spans.push(SpanRow {
@@ -297,7 +356,8 @@ fn read_trace(mut db: bsqlite.Database, id: lens.core.TraceId, max_logs: u64) ->
             }
         })
     }
-    let found = db.query_params("SELECT $LOG_COLUMNS FROM logs WHERE trace_id=?1 ORDER BY id LIMIT $max_logs", [trace_val(id)])?
+    let most = max_logs
+    let found = read_page(mut db, "SELECT $LOG_COLUMNS FROM logs WHERE trace_id=?1 ORDER BY id", [trace_val(id)], mut most)?
     let logs: Vec<Row> = []
     for i in 0..found.len() { logs.push(log_row(services, found, i)) }
     Trace { spans, logs }
@@ -310,13 +370,20 @@ pub fn Reader.trace(mut r: Reader, id: lens.core.TraceId, max_logs: u64) -> Trac
 
 /// Totals for one service since the database was created. Retention does not lower them.
 @derive(Eq, Show)
-pub struct ServiceRow { pub service: str, pub logs: u64, pub error_logs: u64, pub spans: u64, pub error_spans: u64, pub last_ns: u64 }
+pub struct ServiceRow {
+    pub service: str
+    /// The place among all services in the order they were first seen, counting from 0.
+    pub rank: u64
+    pub logs: u64, pub error_logs: u64, pub spans: u64, pub error_spans: u64, pub last_ns: u64
+}
 
 fn list_services(mut db: bsqlite.Database) -> Vec<ServiceRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT service, sum(logs), sum(error_logs), sum(spans), sum(error_spans), max(last_ns) FROM resources GROUP BY service ORDER BY service")?
+    let rows = db.query("SELECT service, sum(logs), sum(error_logs), sum(spans), sum(error_spans), max(last_ns), min(id) FROM resources GROUP BY service ORDER BY service")?
     let out: Vec<ServiceRow> = []
     for i in 0..rows.len() {
-        out.push(ServiceRow { service: text_at(rows, i, 0), logs: count_at(rows, i, 1), error_logs: count_at(rows, i, 2), spans: count_at(rows, i, 3), error_spans: count_at(rows, i, 4), last_ns: count_at(rows, i, 5) })
+        let rank: u64 = 0
+        for other in 0..rows.len() { if int_at(rows, other, 6) < int_at(rows, i, 6) { rank += 1 } }
+        out.push(ServiceRow { service: text_at(rows, i, 0), rank, logs: count_at(rows, i, 1), error_logs: count_at(rows, i, 2), spans: count_at(rows, i, 3), error_spans: count_at(rows, i, 4), last_ns: count_at(rows, i, 5) })
     }
     out
 }

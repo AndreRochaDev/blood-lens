@@ -1,0 +1,196 @@
+/// Proves the design of live following, in every order in which its steps can happen: a page never
+/// misses a log without a note that leads to it, never shows one twice, and always catches up.
+///
+/// The steps are those of `send_news` here and of `take`, `load` and `connect` in the page. Logs that
+/// retention deletes are left out.
+namespace lens.web.following_tests
+
+/// Small limits that still reach every case: more logs than one message or one list holds.
+const LOGS: u8 = 5
+const IN_MESSAGE: u32 = 2
+const IN_LIST: u32 = 2
+const UNREAD: u64 = 2
+
+/// One mistake each, to see that the proof would notice.
+@derive(Eq, Copy)
+enum Mistake { None, MovesWhenFull, ForgetsSkipped, ShowsKnown, ResumesAtNewest, KeepsOldStream }
+
+/// Sets of logs are bits, with bit 0 for log 1.
+@derive(Eq, Ord, Hash, Copy)
+struct News { rows: u8, skipped: bool, upto: u8 }
+
+@derive(Eq, Ord, Hash)
+struct World {
+    /// The logs this page searches for, of all that will ever arrive.
+    wanted: u8
+    stored: u8 = 0
+    /// The server's side: whether the page is connected, its place, and what it has not read yet.
+    connected: bool = false
+    after: u8 = 0
+    unread: Vec<News> = []
+    /// The page: its place, what is in its list, and what a note in the list leads to.
+    last: u8 = 0
+    shown: u8 = 0
+    noted: u8 = 0
+    disordered: bool = false
+    /// The newest log when the server answered a request to load, while that answer travels.
+    answer: Option<u8> = .None
+    losses: u8 = 0
+    loads: u8 = 0
+}
+
+@derive(Eq, Ord, Hash, Copy)
+enum Act { Store, Tick, Read, Lose, Connect { from: u8 }, AskLoad, Load }
+
+@derive(Eq, Copy)
+enum Wish { CaughtUp }
+
+@derive(Eq, Copy)
+enum Law { Ticks, Reads, Connects, Loads }
+
+@derive(Copy)
+struct Following { mistake: Mistake }
+
+/// The logs 1 to `n`.
+fn up_to(n: u8) -> u8 { ((1u32 << n.to_u32()) - 1).to_u8() }
+
+/// The newest `most` of a set.
+fn newest_of(set: u8, most: u32) -> u8 {
+    let kept: u8 = 0
+    let left = most
+    for i: u8 in 0..8 {
+        let bit = 128u8 >> i
+        if left > 0 && set & bit != 0 { kept |= bit; left -= 1 }
+    }
+    kept
+}
+
+/// All logs older than the oldest of a set.
+fn before(set: u8) -> u8 { if set == 0 { 0 } else { (set & (~set + 1)) - 1 } }
+
+fn tick(m: Following, mut w: World) {
+    let found = w.wanted & up_to(w.stored) & ~up_to(w.after)
+    if found != 0 {
+        let room = w.unread.len() < UNREAD
+        let rows = newest_of(found, IN_MESSAGE)
+        if room { w.unread.push(News { rows, skipped: rows.popcount().to_u32() == IN_MESSAGE, upto: w.stored }) }
+        if !room && !(m.mistake is .MovesWhenFull) { return }
+    }
+    w.after = w.stored
+}
+
+fn read(m: Following, mut w: World) {
+    let news = w.unread.remove(0) ?? return
+    let fresh = if m.mistake is .ShowsKnown { news.rows } else { news.rows & ~up_to(w.last) }
+    let missed = news.skipped && fresh == news.rows
+    w.last = std.num.max(w.last, news.upto)
+    if fresh == 0 { return }
+    let seen = up_to(8 - w.shown.leading_zeros())
+    if fresh & seen != 0 { w.disordered = true }
+    // The note stands between the last row and the first fresh one, or before the whole list.
+    if missed && !(w.shown == 0 && m.mistake is .ForgetsSkipped) { w.noted |= w.wanted & before(fresh) & ~seen }
+    w.shown |= fresh
+}
+
+fn connect(m: Following, mut w: World, from: u8) {
+    w.connected = true
+    w.unread.clear()
+    w.after = if m.mistake is .ResumesAtNewest { w.stored } else { from }
+}
+
+fn load(m: Following, mut w: World, newest: u8) {
+    let all = w.wanted & up_to(newest)
+    w.shown = newest_of(all, IN_LIST)
+    w.noted = all & ~w.shown
+    w.last = newest
+    w.answer = .None
+    // The page closes the old stream, which may be ahead of the answer, and opens one from here.
+    if !(m.mistake is .KeepsOldStream) { connect(m, mut w, newest) }
+}
+
+impl verify.Named<Act> for Following {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Store => "store"
+            .Tick => "tick"
+            .Read => "read"
+            .Lose => "lose"
+            .Connect { from } => "connect from $from"
+            .AskLoad => "ask to load"
+            .Load => "load"
+        }
+    }
+}
+
+impl verify.Model<World, Act> for Following {
+    fn init(_m: Self, mut out: Vec<World>) {
+        for wanted: u8 in 0..=up_to(LOGS) { out.push(World { wanted }) }
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if w.stored < LOGS { out.push(.Store) }
+        if w.connected && w.after < w.stored { out.push(.Tick) }
+        if w.connected && !w.unread.is_empty() { out.push(.Read) }
+        if w.connected && w.losses < 2 { out.push(.Lose) }
+        // A page has one stream for all its panes, which starts where the last of them stopped.
+        if !w.connected { for from: u8 in 0..=w.last { out.push(.Connect { from }) } }
+        if w.answer is .None && w.loads < 2 { out.push(.AskLoad) }
+        if w.answer is .Some(_) { out.push(.Load) }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Store => next.stored += 1
+            .Tick => tick(m, mut next)
+            .Read => read(m, mut next)
+            .Lose => { next.connected = false; next.unread.clear(); next.losses += 1 }
+            .Connect { from } => connect(m, mut next, from)
+            .AskLoad => { next.answer = .Some(w.stored); next.loads += 1 }
+            .Load => load(m, mut next, w.answer ?? return .None)
+        }
+        .Some(move next)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.wanted & up_to(w.last) & ~(w.shown | w.noted) != 0 { broken.push(verify.FailureId.invariant("page", .Custom("missed a log"))) }
+        if w.disordered { broken.push(verify.FailureId.invariant("page", .Custom("a log twice or out of order"))) }
+    }
+}
+
+impl verify.Temporal<World, Act, Wish, Law> for Following {
+    fn holds(_m: Self, _p: Wish, w: World) -> bool { w.wanted & up_to(w.stored) & ~(w.shown | w.noted) == 0 }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Tick => .Some(.Ticks)
+            .Read => .Some(.Reads)
+            .Connect { .. } => .Some(.Connects)
+            .Load => .Some(.Loads)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Ticks => 0, .Reads => 1, .Connects => 2, .Loads => 3 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.EventuallyAlways { pred: .CaughtUp })
+        for law in [Law.Ticks, .Reads, .Connects, .Loads] { fair.push(.Weak { law }) }
+    }
+}
+
+test "in every order of events, a page misses no log, shows none twice and catches up" {
+    let spec = verify.spec<Following, World, Act>(Following { mistake: .None })
+    let space = spec.explore(.{ name: "following" })
+    assert space.states_len() > 200_000
+    spec.liveness<Following, World, Act, Wish, Law>(space, .{ name: "following" })
+}
+
+fn found(mistake: Mistake) -> verify.Proof<Act> { verify.spec<Following, World, Act>(Following { mistake }).try_explore(.{ name: "following" }).verdict }
+
+test "the proof of following notices each mistake" {
+    verify.assert_all_break([
+        verify.breaks("moves when full", found(.MovesWhenFull), kind: .Some(.Custom("missed a log")))
+        verify.breaks("forgets skipped", found(.ForgetsSkipped), kind: .Some(.Custom("missed a log")))
+        verify.breaks("shows known", found(.ShowsKnown), kind: .Some(.Custom("a log twice or out of order")))
+        verify.breaks("resumes at newest", found(.ResumesAtNewest), kind: .Some(.Custom("missed a log")))
+        verify.breaks("keeps the old stream", found(.KeepsOldStream), .{})
+    ])
+}

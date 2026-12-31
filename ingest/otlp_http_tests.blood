@@ -9,7 +9,7 @@ fn next() -> lens.core.Batch needs { Intake } {
 }
 
 test "a JSON export is queued, redacted, and reports dropped records" {
-    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.new([])?) } {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000), App.Otlp(lens.core.Redactor.new([])?) } {
         let r = http.call(.Post, "/v1/logs", JSON, ONE_LOG)
         assert r.status == 200 && r.content_type == "application/json"
         assert std.bytes.eq(r.body.as_bytes(), "{\"partialSuccess\":{\"rejectedLogRecords\":\"1\",\"errorMessage\":\"records with an invalid trace or span ID were dropped\"}}")
@@ -20,7 +20,7 @@ test "a JSON export is queued, redacted, and reports dropped records" {
 }
 
 test "a full queue answers 503 and asks for a retry, and nothing is half stored" {
-    provide { std.sys.Clock.Fixed, Intake.Queue(1), App.Otlp(lens.core.Redactor.off()) } {
+    provide { std.sys.Clock.Fixed, Intake.Queue(1, 1_000_000), App.Otlp(lens.core.Redactor.off()) } {
         assert http.call(.Post, "/v1/logs", JSON, ONE_LOG).status == 200
         let busy = http.call(.Post, "/v1/logs", JSON, ONE_LOG)
         assert busy.status == 503
@@ -32,7 +32,7 @@ test "a full queue answers 503 and asks for a retry, and nothing is half stored"
 }
 
 test "requests that cannot be read are refused with the right status" {
-    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.off()) } {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000), App.Otlp(lens.core.Redactor.off()) } {
         assert http.call(.Post, "/v1/logs", JSON, "{").status == 400
         assert http.call(.Post, "/v1/logs", PROTOBUF, "{").status == 400
         assert http.call(.Post, "/v1/logs", "", "{}").status == 415
@@ -48,7 +48,7 @@ test "requests that cannot be read are refused with the right status" {
 }
 
 test "metrics are counted and refused, so exporters know they were dropped" {
-    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.off()) } {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000), App.Otlp(lens.core.Redactor.off()) } {
         let body = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"a\",\"sum\":{\"dataPoints\":[{},{}]}},{\"name\":\"b\",\"gauge\":{\"dataPoints\":[{}]}}]}]}]}"
         let r = http.call(.Post, "/v1/metrics", JSON, body)
         assert r.status == 200
@@ -58,7 +58,7 @@ test "metrics are counted and refused, so exporters know they were dropped" {
 }
 
 test "pages on this machine may send telemetry and pages on the web may not" {
-    provide { std.sys.Clock.Fixed, Intake.Queue(4), App.Otlp(lens.core.Redactor.off()) } {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000), App.Otlp(lens.core.Redactor.off()) } {
         let local = http.call(.Post, "/v1/logs", "${JSON}Origin: http://localhost:3000\r\n", ONE_LOG)
         assert local.status == 200 && local.header("Access-Control-Allow-Origin") == .Some("http://localhost:3000")
         let ask = http.call(.Options, "/v1/logs", "Origin: http://127.0.0.1:5173\r\nAccess-Control-Request-Method: POST\r\n")
@@ -71,7 +71,7 @@ test "pages on this machine may send telemetry and pages on the web may not" {
 }
 
 test "a real HTTP client can export bytes that are not text" {
-    provide { std.sys.Clock.Fixed, Intake.Queue(8), App.Otlp(lens.core.Redactor.off()), http.Call.Loopback } {
+    provide { std.sys.Clock.Fixed, Intake.Queue(8, 1_000_000), App.Otlp(lens.core.Redactor.off()), http.Call.Loopback } {
         // One log with nothing but a time.
         let payload: Vec<u8> = [0x0A, 0x0D, 0x12, 0x0B, 0x12, 0x09, 0x09, 0xFF, 0x80, 0, 0, 0, 0, 0, 0]
         for _ in 0..3 {

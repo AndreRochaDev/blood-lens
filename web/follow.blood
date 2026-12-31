@@ -1,0 +1,158 @@
+/// Sends new logs to open pages. It follows the database by log ID, so the writer never waits for
+/// a browser, and a page that was away continues where it stopped.
+namespace lens.web
+
+/// How often open pages get what is new, and how often their service list is refreshed.
+const TICK_NS: u64 = 100_000_000
+const SERVICES_NS: u64 = 1_000_000_000
+const IDLE_NS: u64 = 5_000_000_000
+/// After so long without an answer from the database, the pages are told.
+const STUCK_NS: u64 = 2_000_000_000
+/// The most logs, and bytes of them, that one pane gets in one tick. Nobody can read more, and the
+/// page loads the rest when somebody scrolls there.
+const TICK_ROWS: u64 = 500
+const TICK_BYTES: u64 = 2_097_152
+/// A browser opens six connections to one address, and a page needs some for its searches.
+const MAX_PAGES: u64 = 4
+
+/// An open page: one search per pane that shows logs, and the last log it has seen.
+pub struct Follower {
+    conn: http.ConnId
+    filters: Vec<lens.core.Filter>
+    /// `.None` starts at the newest log, and tells the page to load afresh.
+    after: Option<u64>
+    since_ns: u64 = 0
+    until_ns: u64 = std.u64.MAX
+}
+
+pub shareable service Follows {
+    /// Starts sending to a page. Answers `false` when too many are opening at once.
+    fn follow(move page: Follower) -> bool
+    /// Waits up to `wait_ns` for the next page.
+    fn next(wait_ns: u64) -> Opened
+    fn close()
+}
+
+pub enum Opened { Page(Follower), Nothing, Closed }
+
+fn drop_pages(move pages: std.sync.Channel<Follower>) { std.sync.Channel.release(move pages) }
+
+fn next_page(pages: std.sync.Channel<Follower>, wait_ns: u64) -> Opened {
+    let got = pages.recv_timeout(wait_ns)
+    match move got {
+        .Ok(page) => .Page(move page)
+        .Err(e) => match e { .Timeout => .Nothing, .Closed => .Closed }
+    }
+}
+
+pub layer Follows.Queue(capacity: u64): Follows {
+    let pages: std.sync.Channel<Follower> = std.sync.Channel.new(capacity)
+    defer drop_pages(move pages)
+
+    fn follow(move page: Follower) -> bool { pages.try_send(move page) is .Ok(_) }
+    fn next(wait_ns: u64) -> Opened { next_page(pages, wait_ns) }
+    fn close() { pages.close() }
+}
+
+/// The hub topic that only this page listens to. Without a listener the page is gone.
+fn topic(conn: http.ConnId) -> str { "page-${conn.raw()}" }
+
+/// Appends the new logs of one pane, oldest first.
+fn put_pane(mut out: str, rows: [lens.store.Row]) {
+    // The search answers newest first, and those are the ones to keep when there are too many.
+    let texts: Vec<str> = []
+    let bytes: u64 = 0
+    for row in rows {
+        if bytes > TICK_BYTES { break }
+        let text = ""
+        row.put_json(mut text, LIST_TEXT)
+        bytes += text.len()
+        texts.push(move text)
+    }
+    out.push("{\"skipped\":${rows.len() == TICK_ROWS || texts.len() < rows.len()},\"rows\":[")
+    for i in 0..texts.len() {
+        if i > 0 { out.push(",") }
+        out.push(texts[texts.len() - 1 - i])
+    }
+    out.push("]}")
+}
+
+/// Sends one page what arrived up to `newest`. Its place moves only when the hub took the message.
+fn send_news(mut r: lens.store.Reader, run: str, mut page: Follower, newest: u64) needs { http.SseHub, std.sys.Fs } fails { lens.store.StoreError } {
+    let .Some(after) = page.after else {
+        if http.SseHub.publish(topic(page.conn), http.SseFrame { event: "reset", id: cursor(run, newest), data: "{}" }) > 0 { page.after = .Some(newest) }
+        return
+    }
+    if newest <= after { return }
+    let out = "{\"panes\":["
+    let found: u64 = 0
+    for i in 0..page.filters.len() {
+        let rows = r.search(lens.store.LogQuery { filter: page.filters[i].clone(), limit: TICK_ROWS, after_id: after, before_id: newest + 1, since_ns: page.since_ns, until_ns: page.until_ns })?
+        found += rows.len()
+        if i > 0 { out.push(",") }
+        put_pane(mut out, rows)
+    }
+    out.push("]}")
+    if found == 0 || http.SseHub.publish(topic(page.conn), http.SseFrame { event: "logs", id: cursor(run, newest), data: move out }) > 0 { page.after = .Some(newest) }
+}
+
+fn send_all(pages: [Follower], event: str, data: str) needs { http.SseHub } {
+    for p in pages { let _ = http.SseHub.publish(topic(p.conn), http.SseFrame { event: event.clone(), data: data.clone() }) }
+}
+
+/// Serves open pages until `Follows` is closed. Without pages it sleeps.
+fn run_follower(path: str, run: str, link: Link) needs { Follows, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let pages: Vec<Follower> = []
+    let sent = ""
+    let services_due: u64 = 0
+    let worked: u64 = 0
+    let told = false
+    while true {
+        match move Follows.next(if pages.is_empty() { IDLE_NS } else { TICK_NS }) {
+            .Page(page) => {
+                if pages.len() >= MAX_PAGES {
+                    // At most MAX_PAGES long, so moving the rest up costs nothing.
+                    let oldest = pages.remove(0) ?? continue
+                    let _ = http.SseHub.publish(topic(oldest.conn), http.SseFrame { event: "parked", data: "{}" })
+                }
+                if pages.is_empty() { worked = std.sys.Clock.now() }
+                pages.push(move page)
+                sent = ""
+                services_due = 0
+            }
+            .Nothing => ()
+            .Closed => return
+        }
+        pages.retain({ p => http.SseHub.subscriber_count(topic(p.conn)) > 0 })
+        link.pages.store(pages.len(), .Release)
+        if pages.is_empty() { continue }
+        let round = try {
+            let r = lens.store.Reader.open(path)?
+            defer lens.store.Reader.close(move r)
+            let newest = r.newest_id()?
+            for i in 0..pages.len() { send_news(mut r, run, mut pages[i], newest)? }
+            let now = std.sys.Clock.now()
+            if now >= services_due {
+                services_due = now + SERVICES_NS
+                let list = ""
+                lens.store.put_services_json(mut list, r.services()?)
+                if list != sent {
+                    send_all(pages, "services", list)
+                    sent = move list
+                }
+            }
+        }
+        // The writer may hold the file for a moment, so the next tick tries again.
+        let now = std.sys.Clock.now()
+        if round is .Ok(_) {
+            worked = now
+            told = false
+        } else if !told && now - worked > STUCK_NS {
+            told = true
+            send_all(pages, "stuck", "{}")
+            // The first list after this tells the pages that it works again.
+            sent = ""
+            services_due = 0
+        }
+    }
+}

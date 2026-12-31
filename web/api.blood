@@ -1,0 +1,128 @@
+/// Answers the page's questions from the database, read-only.
+namespace lens.web
+
+/// The most logs in one answer, and the longest text in a list. The details have all of it.
+const MAX_ROWS: u64 = 1000
+const LIST_TEXT: u64 = 2000
+
+/// A refusal: the HTTP status, what to tell the person, and where in the search the problem is.
+struct Refused { status: u16, reason: str, at: Option<u64> = .None }
+
+@derive(http.Query)
+struct LogsQuery { q: Option<str>, before: Option<u64>, after: Option<u64>, limit: Option<u64>, since_ms: Option<u64>, until_ms: Option<u64> }
+
+@derive(http.Query)
+struct TracesQuery { service: Option<str>, name: Option<str>, errors: Option<bool>, min_ms: Option<u64>, since_ms: Option<u64>, until_ms: Option<u64>, limit: Option<u64> }
+
+/// How long one histogram may count.
+const COUNT_NS: u64 = 1_000_000_000
+
+fn json_answer(status: u16, move text: str) -> http.Response { http.Response.text(status, move text).with_content_type("application/json") }
+
+fn refusal(e: Refused) -> http.Response {
+    let at = if e.at is .Some(n) { ",\"at\":$n" } else { "" }
+    json_answer(e.status, "{\"error\":${std.json.encode(e.reason)}$at}")
+}
+
+fn query_text(req: http.Request) -> str { std.text.from_utf8_lossy(req.query()) }
+
+fn bad_query(e: http.QueryError) -> Refused { Refused { status: 400, reason: "cannot read the address: ${std.text.show(e)}" } }
+
+fn parse_filter(text: str) -> lens.core.Filter fails { Refused } {
+    lens.core.Filter.parse(text) catch { lens.core.BadQuery { at, reason } => fail Refused { status: 400, reason, at: .Some(at) } }
+}
+
+fn ms_to_ns(ms: u64) -> u64 { ms.saturating_mul(1_000_000) }
+
+/// The last nanosecond of the millisecond that a range ends with.
+fn end_ns(ms: Option<u64>) -> u64 { if ms is .Some(n) { ms_to_ns(n).saturating_add(999_999) } else { std.u64.MAX } }
+
+/// Marks a place in the log. `run` tells two runs apart, whose IDs both start at 1.
+fn cursor(run: str, id: u64) -> str { "$run-$id" }
+
+fn list_logs(mut r: lens.store.Reader, run: str, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let a = http.parse_query<LogsQuery>(query_text(req)) catch { e => fail bad_query(e) }
+    // Read before the search, so that a stream from here on neither skips nor repeats a log.
+    let newest = r.newest_id()?
+    let limit = std.num.min(a.limit ?? 300, MAX_ROWS)
+    let rows = r.search(lens.store.LogQuery {
+        filter: parse_filter(a.q ?? "")?, limit, before_id: std.num.min(a.before ?? std.u64.MAX, newest + 1), after_id: a.after ?? 0
+        since_ns: ms_to_ns(a.since_ms ?? 0), until_ns: end_ns(a.until_ms)
+    })?
+    let out = "{\"cursor\":\"${cursor(run, newest)}\",\"more\":${rows.len() == limit},\"rows\":["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        rows[i].put_json(mut out, LIST_TEXT)
+    }
+    out.push("]}")
+    json_answer(200, move out)
+}
+
+fn one_log(mut r: lens.store.Reader, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let id = std.num.parse_u64(req.param(0) ?? "") catch { _ => fail Refused { status: 400, reason: "a log ID is a number" } }
+    let .Some(found) = r.log(id)? else { fail Refused { status: 404, reason: "this log is no longer stored" } }
+    let out = ""
+    found.put_json(mut out)
+    json_answer(200, move out)
+}
+
+fn histogram(mut r: lens.store.Reader, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let a = http.parse_query<LogsQuery>(query_text(req)) catch { e => fail bad_query(e) }
+    let h = r.histogram(lens.store.LogQuery {
+        filter: parse_filter(a.q ?? "")?, before_id: a.before ?? std.u64.MAX
+        since_ns: ms_to_ns(a.since_ms ?? 0), until_ns: end_ns(a.until_ms)
+    }, COUNT_NS)?
+    let out = ""
+    h.put_json(mut out)
+    json_answer(200, move out)
+}
+
+fn list_traces(mut r: lens.store.Reader, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let a = http.parse_query<TracesQuery>(query_text(req)) catch { e => fail bad_query(e) }
+    let rows = r.traces(lens.store.TraceQuery {
+        with_spans: true
+        service: a.service.clone(), name: a.name ?? "", errors_only: a.errors ?? false, min_duration_ns: ms_to_ns(a.min_ms ?? 0)
+        since_ns: ms_to_ns(a.since_ms ?? 0), until_ns: end_ns(a.until_ms), limit: std.num.min(a.limit ?? 200, MAX_ROWS)
+    })?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        rows[i].put_json(mut out)
+    }
+    out.push("]")
+    json_answer(200, move out)
+}
+
+fn one_trace(mut r: lens.store.Reader, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Refused, lens.store.StoreError } {
+    let .Some(id) = lens.core.TraceId.from_hex(req.param(0) ?? "") else { fail Refused { status: 400, reason: "a trace ID is 32 hex digits" } }
+    let found = r.trace(id, MAX_ROWS)?
+    if found.spans.is_empty() && found.logs.is_empty() { fail Refused { status: 404, reason: "this trace is not stored" } }
+    let out = ""
+    found.put_json(mut out)
+    json_answer(200, move out)
+}
+
+fn list_services(mut r: lens.store.Reader) -> http.Response needs { std.sys.Fs } fails { lens.store.StoreError } {
+    let out = ""
+    lens.store.put_services_json(mut out, r.services()?)
+    json_answer(200, move out)
+}
+
+/// Runs on a worker task, since a search can take a second.
+fn answer(path: str, run: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    try {
+        let r = lens.store.Reader.open(path)?
+        defer lens.store.Reader.close(move r)
+        match req.route_id {
+            LOGS => list_logs(mut r, run, req)?
+            ONE_LOG => one_log(mut r, req)?
+            HISTOGRAM => histogram(mut r, req)?
+            TRACES => list_traces(mut r, req)?
+            ONE_TRACE => one_trace(mut r, req)?
+            _ => list_services(mut r)?
+        }
+    } catch {
+        Refused { status, reason, at } => refusal(Refused { status, reason, at })
+        lens.store.StoreError { reason } => refusal(Refused { status: 503, reason: "cannot read the database: $reason" })
+    }
+}

@@ -11,6 +11,14 @@ struct ServeArgs {
     wrap: Option<str>,
     @cli.Command(short: "p", last_wins: true, default: "4318", value_name: "PORT", help: "Port for OTLP/HTTP, on this machine only")
     port: u16,
+    @cli.Command(last_wins: true, value_name: "PORT", help: "Port for OTLP/gRPC, on this machine only (default: one below --port)")
+    grpc_port: Option<u16>,
+    @cli.Command(help: "Do not receive OTLP/gRPC")
+    no_grpc: cli.Toggle,
+    @cli.Command(last_wins: true, value_name: "PORT", help: "Port for the page in the browser, on this machine only (default: one above --port)")
+    ui_port: Option<u16>,
+    @cli.Command(help: "Do without the page in the browser")
+    no_ui: cli.Toggle,
     @cli.Command(last_wins: true, value_name: "PATH", help: "Keep telemetry in this file (default: a file that is deleted at the end)")
     db: Option<str>,
     @cli.Command(last_wins: true, default: "1024", value_name: "MB", help: "Delete the oldest telemetry beyond this size")
@@ -84,7 +92,7 @@ struct ErrorsArgs {
 
 /// See the logs and traces of the programs on this machine
 @derive(cli.Command)
-@cli.Command(name: "blood-lens", version: "blood-lens 0.1.0", after_help: "Examples:\n  my-app 2>&1 | blood-lens --service api        collect what a program prints\n  blood-lens --wrap api -- cargo run            the same, and keep its exit code\n  blood-lens                                    receive OpenTelemetry on port 4318\n  my-app 2>&1 | blood-lens --tui                watch and search live\n  blood-lens logs 'level>=warn timeout'         search what is collected so far\n  blood-lens logs -f service=api                follow new logs\n\nA search is made of words, \"phrases\", /regex/, level>=warn, service=api, trace:ID and @key=value,\njoined by spaces or OR, with - in front to exclude. A word matches the start of a word.")
+@cli.Command(name: "blood-lens", version: "blood-lens 0.1.0", after_help: "Examples:\n  my-app 2>&1 | blood-lens --service api        collect what a program prints\n  blood-lens --wrap api -- cargo run            the same, and keep its exit code\n  blood-lens                                    receive OpenTelemetry on ports 4317 (gRPC) and 4318 (HTTP)\n  my-app 2>&1 | blood-lens --tui                watch and search live\n  blood-lens logs 'level>=warn timeout'         search what is collected so far\n  blood-lens logs -f service=api                follow new logs\n\nA search is made of words, \"phrases\", /regex/, level>=warn, service=api, trace:ID and @key=value,\njoined by spaces or OR, with - in front to exclude. A word matches the start of a word.")
 enum Cmd {
     @cli.Command(root: true, help: "See the logs and traces of the programs on this machine")
     Serve(ServeArgs),

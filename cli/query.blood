@@ -62,7 +62,7 @@ fn logs(a: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Ran
         // The search answers newest first; a terminal reads downwards.
         for i in 0..rows.len() {
             let row = rows[rows.len() - 1 - i]
-            if a.json.on { put_log_json(mut out, row) } else { put_log(mut out, look, row, day) }
+            if a.json.on { row.put_json(mut out, std.u64.MAX); out.push("\n") } else { put_log(mut out, look, row, day) }
         }
         if out != "" && !print(out) { return }
         if !a.follow.on { return }

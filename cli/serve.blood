@@ -2,7 +2,8 @@
 /// Ctrl-C or the end of the wrapped command.
 namespace lens.cli
 
-const QUEUED_BATCHES: u64 = 128
+const QUEUED_BATCHES: u64 = 16_384
+const QUEUED_BYTES: u64 = 33_554_432
 /// Commits that may wait for the view. The writer never waits for it.
 const QUEUED_COMMITS: u64 = 16
 /// How long the program we collect from may take to end after the first Ctrl-C.
@@ -32,10 +33,11 @@ fn prepare_live(path: str) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
     remove_database(path)
 }
 
-fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Stop } {
+/// `option` is the flag that changes the port.
+fn listen(port: u16, option: str) -> std.os.Fd needs { std.sys.Net } fails { Stop } {
     http.listen(port) catch {
         std.sys.IoError { kind, .. } => fail Stop { message: match kind {
-            .Other { code } => if code == std.os.EADDRINUSE { "port $port is in use, maybe by another blood-lens. Choose another with --port" } else { "cannot listen on port $port (error $code)" }
+            .Other { code } => if code == std.os.EADDRINUSE { "port $port is in use, maybe by another blood-lens. Choose another with $option" } else { "cannot listen on port $port (error $code)" }
             _ => "cannot listen on port $port: ${std.text.show(kind)}"
         } }
     }
@@ -65,7 +67,15 @@ fn source_of(a: ServeArgs) -> Source needs { std.sys.Stdio } fails { Stop } {
 }
 
 /// What one run needs, whether or not it has a view.
-struct Run { args: ServeArgs, rx: lens.core.Redactor, from: Source, path: str }
+struct Run {
+    args: ServeArgs
+    rx: lens.core.Redactor
+    from: Source
+    path: str
+    /// Where the page is, unless there is none.
+    page: Option<str>
+    grpc_port: u16
+}
 
 /// Reads the source to its end and returns the exit code that it stands for. A view needs the
 /// screen and the keys for itself.
@@ -96,12 +106,26 @@ fn feed(r: Run, link: Link) -> u8 needs { lens.ingest.Intake, lens.ingest.Live, 
 
 /// Decides, a few times a second, whether the receiver should go on.
 @derive(Copy)
-struct Watch { wrapped: bool, view: bool, asked_ms: Option<u64> = .None }
+struct Watch {
+    wrapped: bool
+    /// Whether the logs are shown in this terminal.
+    view: bool
+    asked_ms: Option<u64> = .None
+    /// When a page was last open in a browser.
+    page_ms: Option<u64> = .None
+}
+
+/// How long a page may be away, for example to reload, before it counts as closed.
+const PAGE_AWAY_MS: u64 = 5000
+
+/// Whether somebody still looks at what the command left behind.
+fn watched(w: Watch, now_ms: u64) -> bool { w.view || (if w.page_ms is .Some(at) { now_ms.saturating_sub(at) < PAGE_AWAY_MS } else { false }) }
 
 /// The program we collect from got the same Ctrl-C, and its last words are worth waiting for. A
-/// second signal, or too long a wait, ends everything. With a view it is the person who ends it.
+/// second signal, or too long a wait, ends everything. A run that somebody watches does not end
+/// with its command, since they want to see why it ended.
 fn next_step(mut w: Watch, asked: bool, source_ended: bool, now_ms: u64) -> http.TickAction {
-    if w.wrapped && source_ended && !w.view { return .Stop }
+    if w.wrapped && source_ended && !watched(w, now_ms) { return .Stop }
     if w.asked_ms is .Some(at) {
         let grace = if w.wrapped { WRAP_GRACE_MS } else { PIPE_GRACE_MS }
         return if source_ended || asked || now_ms.saturating_sub(at) > grace { .Stop } else { .Continue }
@@ -122,26 +146,54 @@ struct Link {
     asked: std.sync.Atomic<u32>
     /// The signal that a wrapped command still has to be told about, or 0.
     pass: std.sync.Atomic<i32>
+    web: lens.web.Link
+    /// Set this to end the gRPC receiver.
+    no_calls: std.sync.Atomic<bool>
 }
 
 fn Link.new() -> Link {
-    Link { pid: std.sync.Atomic.new(0u32), source_ended: std.sync.Atomic.new(false), asked: std.sync.Atomic.new(0u32), pass: std.sync.Atomic.new(0i32) }
+    Link { pid: std.sync.Atomic.new(0u32), source_ended: std.sync.Atomic.new(false), asked: std.sync.Atomic.new(0u32), pass: std.sync.Atomic.new(0i32), web: lens.web.Link.new(), no_calls: std.sync.Atomic.new(false) }
 }
 
 fn Link.ask(l: Link, pass: i32) { l.pass.store(pass, .Relaxed); let _ = l.asked.fetch_add(1, .Release) }
 
+/// Collecting goes on without the page if its server fails.
+fn serve_page(listener: std.os.Fd, r: Run, link: Link) needs { lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    lens.web.serve(listener, r.path, "http://127.0.0.1:${r.args.port}", link.web) catch {
+        std.sys.IoError { kind, .. } => lens.ingest.Live.say("the page has failed: ${std.text.show(kind)}")
+        std.os.Errno { code } => lens.ingest.Live.say("the page cannot start: error $code")
+        http.WorkerLimitExceeded { limit, .. } => lens.ingest.Live.say("the page cannot start: this machine allows only $limit threads for searches")
+        e => lens.ingest.Live.say("the page cannot start: ${std.text.show(e)}")
+    }
+}
+
+/// Everything else goes on if this fails.
+fn receive_calls(listener: std.os.Fd, r: Run, link: Link) needs { lens.ingest.Intake, lens.ingest.Live, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    lens.ingest.serve_grpc(listener, r.rx, r.args.port, link.no_calls) catch { e => lens.ingest.Live.say("OTLP/gRPC has failed: ${std.text.show(e.kind)}") }
+}
+
 /// Receives and stores until it is time to stop, then stores what is still queued.
-fn receive(r: Run, listener: std.os.Fd, link: Link) needs {
+fn receive(r: Run, listener: std.os.Fd, grpc: Option<std.os.Fd>, ui: Option<std.os.Fd>, link: Link) needs {
     lens.ingest.Intake, lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
 } fails { std.sys.IoError, http.RouteConflict, lens.store.StoreError } {
     let watch = Watch { wrapped: r.args.wrap is .Some, view: r.args.tui.on }
     let heard: u32 = 0
+    let told = false
     let options = http.ServeOptions { config: http.Config { max_body: lens.ingest.MAX_BODY }, tick_ms: .Some(100), drain_ms: 1000 }
     provide { lens.ingest.Storage.File(r.path, r.args.db_max_size.saturating_mul(1_000_000)), lens.ingest.App.Otlp(r.rx) } {
-        if !r.args.tui.on { std.sys.Stdio.eprintln("blood-lens: receiving OpenTelemetry on http://127.0.0.1:${r.args.port}. Search with `blood-lens logs`, stop with Ctrl-C") }
+        if !r.args.tui.on {
+            let also = if grpc is .Some(_) { " and on port ${r.grpc_port} for gRPC" } else { "" }
+            std.sys.Stdio.eprintln("blood-lens: receiving OpenTelemetry on http://127.0.0.1:${r.args.port}$also. Search with `blood-lens logs`, stop with Ctrl-C")
+            if r.page is .Some(page) { std.sys.Stdio.eprintln("blood-lens: see it at $page") }
+        }
         scope {
+            // The database exists from here on.
+            let page = fork { if ui is .Some(fd) { serve_page(fd, r, link) } }
+            defer { link.web.stop.store(true, .Release); std.tasks.Task.join_ok(move page) }
             let writer = fork { lens.ingest.run_writer() }
             defer { lens.ingest.Intake.close(); std.tasks.Task.join_ok(move writer) }
+            let calls = fork { if grpc is .Some(fd) { receive_calls(fd, r, link) } }
+            defer { link.no_calls.store(true, .Release); std.tasks.Task.join_ok(move calls) }
             http.serve_on(listener, options, { now_ms =>
                 let count = link.asked.load(.Acquire)
                 let asked = count != heard
@@ -150,18 +202,26 @@ fn receive(r: Run, listener: std.os.Fd, link: Link) needs {
                 let pass = link.pass.load(.Relaxed)
                 let to = link.pid.load(.Acquire)
                 if asked && pass != 0 && to != 0 && !ended { std.sys.Process.kill(to.to_u64(), pass) ?? () }
-                next_step(mut watch, asked, ended, now_ms)
+                if link.web.pages.load(.Acquire) > 0 { watch.page_ms = .Some(now_ms) }
+                if ended && watch.wrapped && !told && !watch.view && watched(watch, now_ms) {
+                    told = true
+                    lens.ingest.Live.say("the command has ended. Its logs stay until you close the page or press Ctrl-C")
+                }
+                let step = next_step(mut watch, asked, ended, now_ms)
+                // Each server looks for this every 100 ms, so tell them all at the same time.
+                if step is .Stop { link.no_calls.store(true, .Release); link.web.stop.store(true, .Release) }
+                step
             })?
         }
     }
 }
 
 /// Receives to the end, and says what went wrong, if anything did.
-fn receive_all(r: Run, listener: std.os.Fd, link: Link) -> str needs {
+fn receive_all(r: Run, listener: std.os.Fd, grpc: Option<std.os.Fd>, ui: Option<std.os.Fd>, link: Link) -> str needs {
     lens.ingest.Intake, lens.ingest.Live, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
 } {
     let why = ""
-    receive(r, listener, link) catch {
+    receive(r, listener, grpc, ui, link) catch {
         std.sys.IoError { kind, .. } => why = "the receiver failed: ${std.text.show(kind)}"
         lens.store.StoreError { reason } => why = "cannot use ${r.path}: $reason"
         e => why = "the receiver cannot start: ${std.text.show(e)}"
@@ -178,15 +238,15 @@ fn hear_signal(signals: std.sys.SignalWatcher, link: Link, wait_ns: u64) needs {
 
 /// Runs everything to its end and returns the exit code. Signals and the terminal belong to this
 /// task, which must be the first one.
-fn collect(r: Run, listener: std.os.Fd, signals: std.sys.SignalWatcher) -> u8 needs {
+fn collect(r: Run, listener: std.os.Fd, grpc: Option<std.os.Fd>, ui: Option<std.os.Fd>, signals: std.sys.SignalWatcher) -> u8 needs {
     lens.ingest.Live, lens.tui.Board, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys
 } {
     let link = Link.new()
-    provide { lens.ingest.Intake.Queue(QUEUED_BATCHES) } {
+    provide { lens.ingest.Intake.Queue(QUEUED_BATCHES, QUEUED_BYTES) } {
         scope {
             let feeder = fork { feed(r, link) }
-            let receiver = fork { receive_all(r, listener, link) }
+            let receiver = fork { receive_all(r, listener, grpc, ui, link) }
             let why = ""
             if r.args.tui.on {
                 // The keys come from the terminal even while a program is piped into standard input.
@@ -220,9 +280,15 @@ fn serve(a: ServeArgs) -> u8 needs {
     std.os.ExitCleanup, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } fails { Stop } {
     if a.tui.on && !std.sys.Stdio.is_tty(1) { fail Stop { message: "--tui needs a terminal" } }
-    let r = Run { args: a.clone(), rx: redactor(a)?, from: source_of(a)?, path: a.db.clone() ?? live_path(a.port) }
-    let listener = listen(a.port)?
+    let ui_port = a.ui_port ?? (if a.port == std.u16.MAX { a.port - 1 } else { a.port + 1 })
+    let grpc_port = a.grpc_port ?? (if a.port < 2 { a.port + 2 } else { a.port - 1 })
+    let r = Run { args: a.clone(), rx: redactor(a)?, from: source_of(a)?, path: a.db.clone() ?? live_path(a.port), page: if a.no_ui.on { .None } else { .Some("http://127.0.0.1:$ui_port") }, grpc_port }
+    let listener = listen(a.port, "--port")?
     defer std.sys.Net.close(move listener) ?? ()
+    let grpc: Option<std.os.Fd> = if a.no_grpc.on { .None } else { .Some(listen(grpc_port, "--grpc-port")?) }
+    defer { if move grpc is .Some(fd) { std.sys.Net.close(move fd) ?? () } }
+    let ui: Option<std.os.Fd> = if a.no_ui.on { .None } else { .Some(listen(ui_port, "--ui-port")?) }
+    defer { if move ui is .Some(fd) { std.sys.Net.close(move fd) ?? () } }
     // Before any task starts: threads inherit which signals are held back for the watcher. A thread
     // without that would let Ctrl-C end the program on the spot, with the queue still full.
     let watched: Vec<std.sys.Signal> = [.Int, .Term]
@@ -231,6 +297,6 @@ fn serve(a: ServeArgs) -> u8 needs {
     let signals = std.sys.Signals.open(watched) catch { _ => fail Stop { message: "cannot watch for Ctrl-C" } }
     defer signals.close() ?? ()
     if a.db is .None { prepare_live(r.path)? }
-    if a.tui.on { provide { lens.tui.Board.Live(QUEUED_COMMITS) } { collect(r, listener, signals) } }
-    else { provide { lens.ingest.Live.None, lens.tui.Board.Off } { collect(r, listener, signals) } }
+    if a.tui.on { provide { lens.tui.Board.Live(QUEUED_COMMITS) } { collect(r, listener, grpc, ui, signals) } }
+    else { provide { lens.ingest.Live.None, lens.tui.Board.Off } { collect(r, listener, grpc, ui, signals) } }
 }

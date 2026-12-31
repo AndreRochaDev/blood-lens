@@ -103,3 +103,14 @@ pub fn Batch.len(b: Batch) -> u64 {
     for g in b.groups { n += g.logs.len() + g.spans.len() }
     n
 }
+
+/// Roughly the memory this takes, in bytes.
+pub fn Batch.weight(b: Batch) -> u64 {
+    let n: u64 = 256
+    for g in b.groups {
+        n += 256 + g.resource.attributes.len()
+        for l in g.logs { n += 256 + l.body.len() + l.attributes.len() }
+        for s in g.spans { n += 384 + s.name.len() + s.attributes.len() + s.events.len() + s.links.len() }
+    }
+    n
+}

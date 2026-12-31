@@ -1,0 +1,130 @@
+namespace lens.ingest
+
+/// A program that exports over gRPC, without a network in between.
+struct Caller { conn: http.H2Conn, sent: std.bytes.Bytes, wire: Wire }
+
+fn Caller.new() -> Caller {
+    let sent = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, http.H2Config { max_body: 64 * 1_048_576, max_buffered: 128 * 1_048_576 }, mut sent)
+    Caller { conn, sent, wire: Wire.new() }
+}
+
+fn framed(data: [u8], flag: u8) -> Vec<u8> {
+    let out: Vec<u8> = [flag]
+    for shift in [24u64, 16, 8, 0] { out.push((data.len() >> shift).to_u8()) }
+    out.append_cloned(data.to_vec())
+    out
+}
+
+fn Caller.ask(mut c: Caller, path: str, encoding: str, move body: Vec<u8>) fails { http.H2Error } {
+    let headers: Vec<http.H2Field> = [field(":method", "POST"), field(":scheme", "http"), field(":authority", "localhost:4317"), field(":path", path), field("content-type", "application/grpc+proto"), field("te", "trailers")]
+    if encoding != "" { headers.push(field("grpc-encoding", encoding)) }
+    let _ = c.conn.request(http.H2Message { headers, body: move body }, mut c.sent)?
+}
+
+/// Passes bytes to and fro, `step` at a time, and returns the answers as `status message`.
+fn Caller.answers(mut c: Caller, step: u64) -> Vec<str> needs { Intake, std.sys.Clock } fails { http.H2Error } {
+    let out: Vec<str> = []
+    while !c.sent.is_empty() {
+        let bytes = c.sent.view_of().to_vec()
+        c.sent.clear()
+        let from: u64 = 0
+        while from < bytes.len() {
+            let to = std.num.min(from + step, bytes.len())
+            c.wire.input.push_bytes(bytes[from..to])
+            assert c.wire.take(lens.core.Redactor.off(), 4318)
+            from = to
+        }
+        let at: u64 = 0
+        while c.conn.receive(c.wire.output, mut at, mut c.sent)? is .Some(event) {
+            if event is .Message { message, .. } {
+                let status = ""
+                for f in message.trailers { if std.bytes.eq(f.name, "grpc-status") { status = std.text.from_utf8_lossy(f.value) } }
+                if status == "" { status = "${header(message, ":status")}/${header(message, "grpc-status")}" }
+                out.push("$status ${header(message, "grpc-message")}".trim().clone())
+            }
+        }
+        c.wire.output.clear()
+    }
+    out
+}
+
+const EXPORT_LOGS: str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+
+fn one_log() -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.message(5, lens.core.fixtures.any_text("hello"))
+    lens.core.fixtures.request("api", "main", [w.finish()])
+}
+
+test "calls are answered however their bytes arrive, in every encoding" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(32, 1_000_000) } {
+        for step in [1u64, 7, 100_000] {
+            let c = Caller.new()
+            let plain = one_log()
+            c.ask(EXPORT_LOGS, "", framed(plain, 0))?
+            c.ask(EXPORT_LOGS, "identity", framed(plain, 0))?
+            c.ask(EXPORT_LOGS, "gzip", framed(std.compress.gzip.compress(plain), 1))?
+            c.ask(EXPORT_LOGS, "zstd", framed(std.compress.zstd.compress(plain), 1))?
+            c.ask("/opentelemetry.proto.collector.trace.v1.TraceService/Export", "", framed([], 0))?
+            assert c.answers(step)? == ["0", "0", "0", "0", "0"]
+            assert Intake.waiting() == 4
+            for _ in 0..4 {
+                let batch = next()
+                assert batch.groups[0].resource.service == "api" && batch.groups[0].logs[0].body == "hello"
+            }
+        }
+    }
+}
+
+test "calls that cannot be read are refused, and the connection goes on" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(1, 1_000_000) } {
+        let c = Caller.new()
+        c.ask("/other.Service/Export", "", framed([], 0))?
+        c.ask(EXPORT_LOGS, "br", framed([], 0))?
+        c.ask(EXPORT_LOGS, "", framed([0x0A, 0x7F], 0))?
+        c.ask(EXPORT_LOGS, "gzip", framed([1, 2, 3], 1))?
+        c.ask(EXPORT_LOGS, "", [0, 0, 0, 0, 9, 1])?
+        c.ask(EXPORT_LOGS, "", [])?
+        let codes: Vec<str> = []
+        for a in c.answers(1000)? { codes.push(a.split(" ")[0].clone()) }
+        assert codes == ["200/12", "200/12", "200/3", "200/13", "200/13", "200/3"]
+        // The queue has room for one. The next exporter is told to come again.
+        c.ask(EXPORT_LOGS, "", framed(one_log(), 0))?
+        c.ask(EXPORT_LOGS, "", framed(one_log(), 0))?
+        let last = c.answers(1000)?
+        assert last[0] == "0" && last[1].starts_with("200/14 blood-lens is busy")
+        assert Intake.waiting() == 1
+    }
+}
+
+test "a small message cannot unpack into a huge one" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000) } {
+        let zeros: Vec<u8> = Vec.filled(MAX_BODY + 1, 0u8)
+        let c = Caller.new()
+        c.ask(EXPORT_LOGS, "gzip", framed(std.compress.gzip.compress(zeros), 1))?
+        let all = c.answers(100_000)?
+        assert all.len() == 1 && all[0].starts_with("200/8")
+        c.ask(EXPORT_LOGS, "", framed(zeros, 0))?
+        assert c.answers(100_000)?[0].starts_with("200/8")
+        assert Intake.waiting() == 0
+    }
+}
+
+test "programs that speak something else learn what is wrong" {
+    provide { std.sys.Clock.Fixed, Intake.Queue(4, 1_000_000) } {
+        let web = Wire.new()
+        web.input.push_str("PO")
+        assert web.take(lens.core.Redactor.off(), 4318)
+        web.input.push_str("ST /v1/logs HTTP/1.1\r\n\r\n")
+        assert !web.take(lens.core.Redactor.off(), 4318)
+        let said = std.text.from_utf8_lossy(web.output)
+        assert said.starts_with("HTTP/1.1 400 ") && said.contains("http://127.0.0.1:4318\n")
+        let secure = Wire.new()
+        secure.input.push_bytes([0x16, 3, 1, 0, 200])
+        assert !secure.take(lens.core.Redactor.off(), 4318) && secure.output.is_empty()
+        let noise = Wire.new()
+        noise.input.push_bytes(Vec.filled(64, 0xFFu8))
+        assert !noise.take(lens.core.Redactor.off(), 4318)
+    }
+}

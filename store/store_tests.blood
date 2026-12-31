@@ -191,7 +191,7 @@ test "errors are grouped by signature and services are counted" {
         assert errors.len() == 2
         assert errors[0].count == 5 && errors[0].latest.log.body == "disk full" && errors[0].last_ns == 109
         assert errors[1].count == 5 && errors[1].latest.log.body == "user 8 not found" && errors[1].first_ns == 100
-        assert list_services(mut disk.db)? == [ServiceRow { service: "api", logs: 10, error_logs: 10, spans: 0, error_spans: 0, last_ns: 109 }]
+        assert list_services(mut disk.db)? == [ServiceRow { service: "api", rank: 0, logs: 10, error_logs: 10, spans: 0, error_spans: 0, last_ns: 109 }]
     }
 }
 
@@ -253,5 +253,67 @@ test "after a failure the store starts over on a new connection and goes on" {
         assert search_logs(mut disk.db, q)?.len() == 2
         // Both logs share the one resource that was stored before the failure.
         assert first_int(disk.db.query("SELECT count(*) FROM resources")?) == 1
+    }
+}
+
+test "a log is found by its ID, with its resource, and its JSON survives any cut" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = Disk.open("/t.db")?
+        defer Disk.close(move disk)
+        let batch = some_batch(mut t, 1_767_000_000_000_000_000)
+        batch.groups[0].resource.attributes = "{\"host.name\":\"box\"}"
+        batch.groups[0].logs.push(some_log(mut t, 1_767_000_000_000_000_000))
+        let count = batch.len()
+        let marked = batch.groups[0].logs.len()
+        let first = disk.write([move batch])?
+        let r = Reader.open("/t.db")?
+        defer Reader.close(move r)
+        let last = r.newest_id()?
+        assert last == first + count - 1
+        assert r.log(last + 1)? == .None
+        let rows = r.search(LogQuery { filter: lens.core.Filter.parse("")?, limit: 100 })?
+        for row in rows {
+            let .Some(found) = r.log(row.id)? else { fail std.NotFound {} }
+            assert found.row == row
+            for cut in [t.pick(12), std.u64.MAX] {
+                let out = ""
+                row.put_json(mut out, cut)
+                let c = std.json.Cursor.new(out)
+                let .Some(body) = c.get_field("body")? else { fail std.NotFound {} }
+                assert row.log.body.starts_with(body.as_str()?)
+                assert c.get_field("cut")?.is_some() == (row.log.body.len() > cut || row.log.attributes.len() > cut)
+            }
+            let whole = ""
+            found.put_json(mut whole)
+            let _ = std.json.Cursor.new(whole).get_field("resource")?
+        }
+        let .Some(newest) = r.log(first + marked - 1)? else { fail std.NotFound {} }
+        assert newest.resource == "{\"host.name\":\"box\"}"
+    }
+}
+
+test "logs too large to read at once are indexed and found" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = Disk.open("/t.db")?
+        defer Disk.close(move disk)
+        let trace = lens.core.TraceId { hi: 1, lo: 2 }
+        // 150 MB in all. bsqlite refuses results over 128 MB.
+        let filler = std.text.repeat("x", 500_000)
+        for part in 0..10u64 {
+            let group = lens.core.Group { resource: lens.core.Resource { service: "llm" } }
+            for i in 0..30u64 { group.logs.push(lens.core.Log { time_ns: 1, observed_ns: 1, trace, body: "prompt${part * 30 + i} $filler" }) }
+            let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        }
+        let r = Reader.open("/t.db")?
+        defer Reader.close(move r)
+        for _ in 0..2 {
+            let found = r.search(LogQuery { filter: lens.core.Filter.parse("prompt7")?, limit: 5 })?
+            // Words match by their start, so this is 7 and 70 to 79.
+            assert found.len() == 5 && found[0].id == 80
+            assert r.search(LogQuery { filter: lens.core.Filter.parse("prompt299")?, limit: 5 })?[0].id == 300
+            assert r.search(LogQuery { filter: lens.core.Filter.parse("absent")?, limit: 5 })?.is_empty()
+            assert r.trace(trace, 1000)?.logs.len() > 100
+            while disk.index(4000)? {}
+        }
     }
 }

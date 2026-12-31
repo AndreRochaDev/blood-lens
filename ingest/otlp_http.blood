@@ -40,20 +40,22 @@ fn unpacked(req: http.Request) -> Option<Vec<u8>> fails { Refused } {
     fail Refused { status: 415, reason: "send gzip, zstd or uncompressed bodies" }
 }
 
-/// `ExportXServiceResponse`. All three signals share field numbers and differ only in the JSON name
-/// of the count.
+/// `ExportXServiceResponse` in Protobuf. All three signals share its field numbers.
+fn partial_success(rejected: u64, why: str) -> Vec<u8> {
+    let top = proto.Writer.new()
+    if rejected > 0 {
+        let partial = proto.Writer.new()
+        partial.int64(1, rejected.to_i64())
+        partial.string(2, why)
+        top.message(1, partial.finish())
+    }
+    top.finish()
+}
+
+/// The same for either encoding. In JSON the signals differ in the name of the count.
 fn accepted(route: u32, enc: Encoding, rejected: u64, why: str) -> http.Response {
     match enc {
-        .Protobuf => {
-            let top = proto.Writer.new()
-            if rejected > 0 {
-                let partial = proto.Writer.new()
-                partial.int64(1, rejected.to_i64())
-                partial.string(2, why)
-                top.message(1, partial.finish())
-            }
-            http.Response.bytes(200, top.finish()).with_content_type("application/x-protobuf")
-        }
+        .Protobuf => http.Response.bytes(200, partial_success(rejected, why)).with_content_type("application/x-protobuf")
         .Json => {
             let name = match route { LOGS => "rejectedLogRecords", TRACES => "rejectedSpans", _ => "rejectedDataPoints" }
             let text = if rejected == 0 { "{}" } else { "{\"partialSuccess\":{\"$name\":\"$rejected\",\"errorMessage\":${std.json.encode(why)}}}" }
@@ -88,11 +90,12 @@ fn is_local_origin(origin: str) -> bool {
 }
 
 /// Decodes one export request and queues it. Decoding redacts, so nothing secret passes this point.
-fn receive(rx: lens.core.Redactor, route: u32, enc: Encoding, data: [u8]) -> http.Response needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {
+/// Returns how many records were dropped, and why.
+fn store(rx: lens.core.Redactor, route: u32, enc: Encoding, data: [u8]) -> (u64, str) needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {
     let d = lens.core.Decoding { received_ns: std.sys.Clock.wall().ns.to_u64(), max_bytes: MAX_BODY }
     if route == METRICS {
         let points = if enc == .Protobuf { lens.core.count_metric_points(data, d)? } else { lens.core.count_metric_points_json(data)? }
-        return accepted(METRICS, enc, points, "blood-lens does not store metrics yet")
+        return (points, "blood-lens does not store metrics yet")
     }
     let batch = match (route, enc) {
         (LOGS, .Protobuf) => lens.core.decode_logs(rx, data, d)?
@@ -102,14 +105,15 @@ fn receive(rx: lens.core.Redactor, route: u32, enc: Encoding, data: [u8]) -> htt
     }
     let rejected = batch.rejected
     if batch.len() > 0 && !Intake.offer(move batch) { fail Refused { status: 503, reason: "blood-lens is busy, retry" } }
-    accepted(route, enc, rejected, "records with an invalid trace or span ID were dropped")
+    (rejected, "records with an invalid trace or span ID were dropped")
 }
 
 fn unpack_and_receive(rx: lens.core.Redactor, req: http.Request, enc: Encoding) -> http.Response needs { Intake, std.sys.Clock } fails { Refused, lens.core.BadPayload } {
-    match unpacked(req)? {
-        .Some(plain) => receive(rx, req.route_id, enc, plain)?
-        .None => receive(rx, req.route_id, enc, req.body_bytes())?
+    let (rejected, why) = match unpacked(req)? {
+        .Some(plain) => store(rx, req.route_id, enc, plain)?
+        .None => store(rx, req.route_id, enc, req.body_bytes())?
     }
+    accepted(req.route_id, enc, rejected, why)
 }
 
 /// Answers OTLP requests. Bind it to this machine only: anyone who can reach it can write to it.

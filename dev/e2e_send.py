@@ -1,10 +1,10 @@
-"""Sends traces and logs to blood-lens with the real OpenTelemetry SDK over OTLP/HTTP."""
+"""Sends traces and logs to blood-lens with the real OpenTelemetry SDK.
+
+Usage: python3 dev/e2e_send.py URL [grpc]    The URL has no path. Without `grpc`, it uses OTLP/HTTP.
+"""
 import sys, time
 from opentelemetry import context, trace
 from opentelemetry._logs import LogRecord, SeverityNumber
-from opentelemetry.exporter.otlp.proto.http import Compression
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
@@ -12,12 +12,22 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 base = sys.argv[1]
+if sys.argv[2:] == ["grpc"]:
+    from grpc import Compression
+    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+    to = {"traces": base, "logs": base}
+else:
+    from opentelemetry.exporter.otlp.proto.http import Compression
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    to = {"traces": f"{base}/v1/traces", "logs": f"{base}/v1/logs"}
 resource = Resource.create({"service.name": "checkout", "deployment.environment": "dev"})
 tracing = TracerProvider(resource=resource)
-tracing.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{base}/v1/traces", compression=Compression.Gzip)))
+tracing.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=to["traces"], compression=Compression.Gzip)))
 trace.set_tracer_provider(tracing)
 logs = LoggerProvider(resource=resource)
-logs.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=f"{base}/v1/logs", compression=Compression.Gzip)))
+logs.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=to["logs"], compression=Compression.Gzip)))
 logger = logs.get_logger("shop")
 
 

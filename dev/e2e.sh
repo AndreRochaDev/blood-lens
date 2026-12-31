@@ -18,7 +18,12 @@ is() { [ "$1" = "$2" ] || { echo "got '$1', expected '$2'"; return 1; }; }
 check "starts and listens" up
 trace=$(python3 -W ignore dev/e2e_send.py http://127.0.0.1:4318 2>"$out/sdk.err")
 check "the SDK reports no errors" is "$(cat "$out/sdk.err")" ""
+other=$(python3 -W ignore dev/e2e_send.py http://127.0.0.1:4317 grpc 2>"$out/sdk.err")
+check "nor over gRPC" is "$(cat "$out/sdk.err")" ""
 sleep 0.5
+"$lens" trace "$other" >"$out/trace"
+check "a trace sent over gRPC shows its spans" has "$out/trace" "charge card"
+check "and its logs, without secrets" bash -c "grep -q 'card declined' $out/trace && ! grep -q hunter2 $out/trace"
 "$lens" logs >"$out/logs"; "$lens" trace "$trace" >"$out/trace"; "$lens" traces >"$out/traces"; "$lens" services >"$out/services"; "$lens" errors >"$out/errors"
 "$lens" logs --json 'level>=error' >"$out/json"
 check "logs are found" has "$out/logs" "cart loaded"
@@ -28,13 +33,21 @@ check "a trace shows its spans" has "$out/trace" "charge card"
 check "a trace shows its logs" has "$out/trace" "card declined"
 check "the trace list names the root span" has "$out/traces" "POST /checkout"
 check "services are listed" has "$out/services" checkout
-check "errors are listed" has "$out/errors" "1×"
-check "JSON output is valid and filtered" python3 -c "import json,sys; rows=[json.loads(l) for l in open('$out/json')]; assert len(rows)==1 and rows[0]['trace_id']=='$trace' and rows[0]['attributes']['http.status_code']==402, rows"
+check "errors are listed" has "$out/errors" "2×"
+check "JSON output is valid and filtered" python3 -c "import json,sys; rows=[json.loads(l) for l in open('$out/json')]; assert [r['trace_id'] for r in rows]==['$trace', '$other'] and rows[0]['attributes']['http.status_code']==402, rows"
 check "no secret reaches the disk" bash -c "! grep -aqE 'hunter2|sk-secret-value' $live $live-wal"
 check "the directory is private" is "$(stat -c %a "$(dirname "$live")")" 700
 "$lens" </dev/null >/dev/null 2>"$out/second"; rc=$?
 check "a second run explains the busy port" has "$out/second" "port 4318 is in use"
 check "a second run leaves the database alone" test -s "$live"
+check "the page is served on the next port" bash -c "curl -sf http://127.0.0.1:4319/ | grep -q assets/app.js"
+check "the page answers no other name" is "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:4319/api/v1/logs)" 403
+check "the page is not reachable from other machines" is "$(curl -s -o /dev/null -w '%{http_code}' "http://$(hostname -i | cut -d' ' -f1):4319/")" 000
+"$lens" --port 4418 --ui-port 4319 </dev/null >/dev/null 2>"$out/second"
+check "a busy port for the page is explained" has "$out/second" "--ui-port"
+"$lens" --port 4418 --grpc-port 4317 </dev/null >/dev/null 2>"$out/second"
+check "and so is a busy port for gRPC" has "$out/second" "--grpc-port"
+check "OTLP/HTTP on the gRPC port is pointed to the right one" bash -c "curl -s -XPOST http://127.0.0.1:4317/v1/logs -d '{}' | grep -q http://127.0.0.1:4318"
 kill -INT $pid; wait $pid; rc=$?; pid=
 check "Ctrl-C ends it with code 0" is $rc 0
 check "the temporary database is gone" is "$(ls "$(dirname "$live")")" ""
@@ -72,4 +85,11 @@ signal.signal(signal.SIGINT, bye); print("ready", flush=True)
 while True: time.sleep(0.1)' </dev/null >"$out/echo" 2>/dev/null & pid=$!
 up; sleep 0.5; kill -INT "$(pgrep -P $pid)" $pid; wait $pid; rc=$?; pid=
 check "Ctrl-C reaches both, and the command decides the exit code" is "$rc $(tr '\n' ' ' <"$out/echo")" "4 ready caught "
+
+# --- The page ---
+check "the page in web/assets.blood is the one in web/page" bash dev/embed.sh --check
+"$lens" --no-ui --no-grpc </dev/null >/dev/null 2>"$out/serve.err" & pid=$!
+up; check "--no-ui and --no-grpc open no further port" is "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4319/; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4317/)" 000000
+kill -INT $pid; wait $pid; pid=
+check "the page works in a browser" python3 dev/page_check.py "$lens"
 exit $failed

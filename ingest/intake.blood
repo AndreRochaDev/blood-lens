@@ -19,6 +19,9 @@ pub shareable service Intake {
     fn close()
 }
 
+/// What a batch takes of the room for all. One that is larger than that waits for an empty queue.
+fn share(batch: lens.core.Batch, max_bytes: u64) -> u64 { std.num.min(batch.weight(), max_bytes) }
+
 fn drop_queue(move queue: std.sync.Channel<lens.core.Batch>) { std.sync.Channel.release(move queue) }
 
 fn take_from(queue: std.sync.Channel<lens.core.Batch>, wait_ns: u64) -> Taken {
@@ -29,14 +32,32 @@ fn take_from(queue: std.sync.Channel<lens.core.Batch>, wait_ns: u64) -> Taken {
     }
 }
 
-/// Holds up to `capacity` batches.
-pub layer Intake.Queue(capacity: u64): Intake {
+/// Holds up to `capacity` batches that together take about `max_bytes` of memory. Many programs
+/// send every record by itself, so the number of batches alone would be a bad limit.
+pub layer Intake.Queue(capacity: u64, max_bytes: u64): Intake {
     let queue: std.sync.Channel<lens.core.Batch> = std.sync.Channel.new(capacity)
     defer drop_queue(move queue)
+    let room: std.sync.Semaphore = std.sync.Semaphore.new(max_bytes)
 
-    fn offer(move batch: lens.core.Batch) -> bool { queue.try_send(move batch) is .Ok(_) }
-    fn put(move batch: lens.core.Batch) -> bool { queue.send(move batch) is .Ok(_) }
-    fn take(wait_ns: u64) -> Taken { take_from(queue, wait_ns) }
+    fn offer(move batch: lens.core.Batch) -> bool {
+        let bytes = share(batch, max_bytes)
+        if !room.try_acquire(bytes) { return false }
+        let queued = queue.try_send(move batch) is .Ok(_)
+        if !queued { room.release(bytes) }
+        queued
+    }
+    fn put(move batch: lens.core.Batch) -> bool {
+        let bytes = share(batch, max_bytes)
+        room.acquire(bytes)
+        let queued = queue.send(move batch) is .Ok(_)
+        if !queued { room.release(bytes) }
+        queued
+    }
+    fn take(wait_ns: u64) -> Taken {
+        let taken = take_from(queue, wait_ns)
+        if taken is .Batch(batch) { room.release(share(batch, max_bytes)) }
+        taken
+    }
     fn waiting() -> u64 { queue.len() }
     fn close() { queue.close() }
 }

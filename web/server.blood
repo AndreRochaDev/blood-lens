@@ -1,0 +1,122 @@
+/// The server behind the page. It listens on this machine only and changes nothing.
+namespace lens.web
+
+const PAGE: u32 = 1
+const ASSET: u32 = 2
+const LOGS: u32 = 4
+const ONE_LOG: u32 = 5
+const SERVICES: u32 = 6
+const STREAM_LOGS: u32 = 7
+const INFO: u32 = 8
+const HISTOGRAM: u32 = 9
+const TRACES: u32 = 10
+const ONE_TRACE: u32 = 11
+
+const MAX_PANES: u64 = 4
+/// What may wait in memory for a page that reads slowly. Beyond this it is disconnected, and
+/// continues from its last log when it reconnects.
+const MAX_UNREAD: u64 = 16_777_216
+
+const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+@derive(http.Query)
+struct StreamQuery { q: Vec<str>, after: Option<str>, since_ms: Option<u64>, until_ms: Option<u64> }
+
+/// Whether the browser believes to be talking to this machine. A page on the web can point its own
+/// name at 127.0.0.1 to read what is served here, but not change the name in this header.
+fn is_local_host(host: str) -> bool {
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if host.len() < name.len() || !host.is_char_boundary(name.len()) || !std.text.eq_fold(host[0..name.len()], name) { continue }
+        let port = host[name.len()..]
+        return port.is_empty() || port.starts_with(":") && std.bytes.of_str(port[1..]).all(|b| b >= 48 && b <= 57)
+    }
+    false
+}
+
+fn asset(text: str, kind: str) -> http.Response { http.Response.text(200, text.clone()).with_content_type(kind) }
+
+fn asset_named(name: str) -> http.Response {
+    let script = "text/javascript; charset=utf-8"
+    match name {
+        "app.css" => asset(APP_CSS, "text/css; charset=utf-8")
+        "base.js" => asset(BASE_JS, script)
+        "logs.js" => asset(LOGS_JS, script)
+        "traces.js" => asset(TRACES_JS, script)
+        "app.js" => asset(APP_JS, script)
+        _ => http.Response.status(404)
+    }
+}
+
+/// The ID in a cursor of this run.
+fn place(run: str, text: str) -> Option<u64> {
+    let start = "$run-"
+    if !text.starts_with(start) { return .None }
+    let id = std.num.parse_u64(text[start.len()..]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    .Some(id)
+}
+
+fn open_stream(run: str, conn: http.ConnId, req: http.Request) -> http.Outcome needs { Follows, http.SseHub } fails { Refused } {
+    let a = http.parse_query<StreamQuery>(query_text(req)) catch { e => fail bad_query(e) }
+    if a.q.len() > MAX_PANES { fail Refused { status: 400, reason: "one page can follow $MAX_PANES searches" } }
+    let filters: Vec<lens.core.Filter> = []
+    for text in a.q { filters.push(parse_filter(text)?) }
+    // A browser that reconnects names the last message it got.
+    let after = place(run, req.header("last-event-id") ?? a.after ?? "")
+    if !http.SseHub.subscribe(conn, topic(conn)) || !Follows.follow(Follower { conn, filters: move filters, after, since_ns: ms_to_ns(a.since_ms ?? 0), until_ns: end_ns(a.until_ms) }) {
+        http.SseHub.unsubscribe_all(conn)
+        fail Refused { status: 503, reason: "too many pages are opening at once" }
+    }
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, max_queue_bytes: MAX_UNREAD } }
+}
+
+/// `receiver` is the address that programs send OpenTelemetry to.
+pub layer Exchange.Web(path: str, run: str, receiver: str): http.Exchange needs { Follows, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/assets/{name}", ASSET)?
+        b.add(.Get, "/api/v1/info", INFO)?
+        b.add(.Get, "/api/v1/stream/logs", STREAM_LOGS)?
+        let slow = http.RoutePolicy { body_plan: .Worker {} }
+        b.add(.Get, "/api/v1/logs", LOGS, slow)?
+        b.add(.Get, "/api/v1/logs/{id}", ONE_LOG, slow)?
+        b.add(.Get, "/api/v1/services", SERVICES, slow)?
+        b.add(.Get, "/api/v1/histogram", HISTOGRAM, slow)?
+        b.add(.Get, "/api/v1/traces", TRACES, slow)?
+        b.add(.Get, "/api/v1/traces/{id}", ONE_TRACE, slow)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !is_local_host(req.header("host") ?? "") { return .Reply(http.Response.text(403, "open this page as http://127.0.0.1\n")) }
+        if req.header("sec-fetch-site") is .Some(from) {
+            // Following a link here is fine, reading from another site is not.
+            if from == "cross-site" && req.header("sec-fetch-mode") != .Some("navigate") { return .Reply(http.Response.text(403, "other sites cannot read this\n")) }
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(other) { return .Reply(move other) }
+        match req.route_id {
+            PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8"))
+            ASSET => .Reply(asset_named(req.param(0) ?? ""))
+            INFO => .Reply(json_answer(200, "{\"version\":\"0.1.0\",\"receiver\":${std.json.encode(receiver)}}"))
+            STREAM_LOGS => open_stream(run, meta.conn_id, req) catch { e => .Reply(refusal(e)) }
+            _ => .Reply(answer(path, run, req))
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in [("Content-Security-Policy", POLICY), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("Cross-Origin-Resource-Policy", "same-origin"), ("Cache-Control", "no-store")] {
+            head.headers.set(name, value) ?? ()
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { http.SseHub.unsubscribe_all(meta.conn_id) }
+}
+
+pub layer WorkerHandler.Search(path: str, run: str): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer(path, run, req)) }
+}

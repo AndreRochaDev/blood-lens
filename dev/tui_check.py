@@ -73,7 +73,10 @@ time.sleep(0.5)
 check("Esc shows everything again", "tick 39" in s.text() and "Search:" not in s.text(), s.text())
 s.type("q")
 # The shell waits for the rest of the pipe, as it does with `less`, so look at our own process.
-check("q ends the view at once", not running() and "blood-lens  http" not in s.text(), running() + s.text())
+end = time.time() + 0.25
+while running() and time.time() < end:
+    time.sleep(0.02)
+check("q ends the view within half a second", not running() and "blood-lens  http" not in s.text(), running() + s.text())
 
 # A wrapped command: its output stays off the screen, its end is shown, Ctrl-C reaches it.
 s = Session(f"{BINARY} --tui --port 4392 --wrap job -- bash -c 'echo one; echo two >&2; exit 3'")

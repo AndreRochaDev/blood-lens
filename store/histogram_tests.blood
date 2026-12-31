@@ -1,0 +1,51 @@
+namespace lens.store
+
+test "bars count every log once, whatever the times" (seed: u64, mut t: std.Tape) {
+    let seconds: Vec<Bar> = []
+    let at: u64 = t.pick(100)
+    let total: u64 = 0
+    for _ in 0..t.pick(400) {
+        at += 1 + (if t.pick(20) == 0 { t.pick(3_000_000) } else { t.pick(3) })
+        let bar = Bar { start_s: at, errors: t.pick(3), warnings: t.pick(3), others: 1 + t.pick(50) }
+        total += bar.total()
+        seconds.push(bar)
+    }
+    let h = widen(seconds, true)
+    let shown: u64 = 0
+    for i in 0..h.bars.len() {
+        shown += h.bars[i].total()
+        assert h.bars[i].start_s % h.step_s == 0
+        if i > 0 { assert h.bars[i].start_s > h.bars[i - 1].start_s }
+    }
+    assert shown + h.outside == total
+    assert h.outside * 100 <= total
+    if !h.bars.is_empty() && h.step_s < 604_800 { assert (h.bars[h.bars.len() - 1].start_s - h.bars[0].start_s) / h.step_s < MAX_BARS }
+}
+
+test "one log from 1970 does not squeeze the rest into one bar" {
+    let seconds: Vec<Bar> = [Bar { start_s: 0, others: 1 }]
+    for i in 0u64..100 { seconds.push(Bar { start_s: 1_767_000_000 + i, others: 10, errors: i % 2 }) }
+    let h = widen(seconds, true)
+    assert h.step_s == 1 && h.bars.len() == 100 && h.outside == 1
+}
+
+test "a histogram counts what the search finds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let disk = Disk.open("/t.db")?
+        defer Disk.close(move disk)
+        let group = lens.core.Group { resource: lens.core.Resource { service: "api" } }
+        for i in 0u64..20_000 {
+            group.logs.push(lens.core.Log { time_ns: (1_767_000_000 + i / 1000) * 1_000_000_000, observed_ns: 0, severity: if i % 100 == 0 { 17 } else if i % 100 == 1 { 13 } else { 9 }, body: if i % 2 == 0 { "even" } else { "odd" } })
+        }
+        let _ = disk.write([lens.core.Batch { groups: [move group] }])?
+        let r = Reader.open("/t.db")?
+        defer Reader.close(move r)
+        let all = r.histogram(LogQuery { filter: lens.core.Filter.parse("")? }, 1_000_000_000)?
+        assert all.complete && all.bars.len() == 20 && all.bars[3] == Bar { start_s: 1_767_000_003, errors: 10, warnings: 10, others: 980 }
+        let even = r.histogram(LogQuery { filter: lens.core.Filter.parse("even")? }, 1_000_000_000)?
+        assert even.bars.len() == 20 && even.bars[0] == Bar { start_s: 1_767_000_000, errors: 10, warnings: 0, others: 490 }
+        let out = ""
+        even.put_json(mut out)
+        assert out.starts_with("{\"step_s\":1,\"outside\":0,\"complete\":true,\"bars\":[[1767000000,10,0,490],")
+    }
+}

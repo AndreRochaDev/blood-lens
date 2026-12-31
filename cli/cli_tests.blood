@@ -63,3 +63,13 @@ test "a run ends when it should, and not before" {
     assert stops_at(false, true, [false, true], [false, false]) == 1
     assert stops_at(true, true, [true, false, false], [false, false, true]) == 2
 }
+
+test "a wrapped run outlives its command while a page is open" {
+    let w = Watch { wrapped: true, view: false, page_ms: .Some(1000) }
+    assert next_step(mut w, false, true, 1100) == .Continue
+    // Reloading the page takes a moment.
+    assert next_step(mut w, false, true, 5900) == .Continue
+    assert next_step(mut w, false, true, 6000) == .Stop
+    w.page_ms = .Some(7000)
+    assert next_step(mut w, true, true, 7000) == .Stop
+}

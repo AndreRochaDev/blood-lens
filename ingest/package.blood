@@ -1,9 +1,10 @@
-/// Everything that brings telemetry in: the OTLP/HTTP receiver, piped lines, wrapped commands and
-/// the single task that writes it all to the store.
+/// Everything that brings telemetry in: the OTLP receivers for HTTP and gRPC, piped lines, wrapped
+/// commands and the single task that writes it all to the store.
 Package {
     name: "lens.ingest"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "lens.core" }
         Dep { name: "lens.store", caps: [.Clock, .Fs, .Random, .Stdio] }
