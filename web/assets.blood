@@ -503,6 +503,7 @@ class LogPane {
     this.last = 0; // the newest log ID this pane has taken account of
     this.more = false; // whether older logs are stored
     this.follow = true;
+    this.end = 0; // where the list was when it last went to its end
     this.unread = 0;
     this.behind = false; // whether so much is unread that it was not kept
     this.chosen = 0;
@@ -645,6 +646,7 @@ class LogPane {
   toEnd() {
     this.list.size();
     this.list.root.scrollTop = this.list.root.scrollHeight;
+    this.end = this.list.root.scrollTop;
   }
 
   goLive() {
@@ -659,7 +661,8 @@ class LogPane {
 
   scrolled() {
     const s = this.list.root;
-    const atEnd = s.scrollTop + s.clientHeight >= s.scrollHeight - this.list.height / 2;
+    // A list that only became shorter, as when the chart appears, was not scrolled away from its end.
+    const atEnd = s.scrollTop + s.clientHeight >= s.scrollHeight - this.list.height / 2 || (this.follow && s.scrollTop >= this.end);
     this.follow = atEnd && !this.behind && !this.chosen;
     if (atEnd && !this.behind) this.unread = 0;
     if (s.scrollTop < this.list.height * 40) this.loadOlder();

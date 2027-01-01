@@ -106,7 +106,7 @@ with sync_playwright() as play:
 
     def open_page(path="", width=1280, height=720, **more):
         page = browser.new_context(viewport={"width": width, "height": height}, **more).new_page()
-        page.on("console", lambda m: troubles.append(m.text) if m.type in ("error", "warning") else None)
+        page.on("console", lambda m: troubles.append(f"{m.text} {m.location.get('url', '')}") if m.type in ("error", "warning") else None)
         page.on("pageerror", lambda e: troubles.append(str(e)))
         page.goto(PAGE + "/" + path)
         page.wait_for_timeout(500)
@@ -127,6 +127,9 @@ with sync_playwright() as play:
     post("logs", "shop", [log(f"order {i} placed", "ERROR" if i % 50 == 0 else "WARN" if i % 50 == 1 else "INFO", at=now - (1000 - i) * 100_000_000, n=i) for i in range(1000)])
     post("logs", "<img src=x onerror=alert(1)>", [log("<script>alert(1)</script> <b>bold</b>", tags=["a", 2])])
     check("the newest log is in view", wait(page, f"{SHOWN}.includes('<b>bold</b>') && {AT_END}"), page.evaluate(SHOWN))
+    page.evaluate("(s => { s.style.flex = 'none'; s.style.height = '200px'; s.dispatchEvent(new Event('scroll')); })(document.querySelector('.scroll'))")
+    check("a list that becomes shorter still follows", wait(page, f"document.getElementById('status').innerText === 'Live' && document.querySelector('.scroll').clientHeight === 200 && {AT_END}"), page.inner_text("#status"))
+    page.evaluate("(s => { s.style.flex = s.style.height = ''; })(document.querySelector('.scroll'))")
     check("markup in logs stays text", page.locator("main b, main script, nav img").count() == 0)
     check("services are listed with their errors", wait(page, "[...document.querySelectorAll('#services li')].some(l => /shop\\s+20\\s+1001/.test(l.innerText))"), page.inner_text("#services"))
     check("few rows exist as elements", page.locator(".row").count() < 80, page.locator(".row").count())
@@ -367,17 +370,20 @@ with sync_playwright() as play:
     page.locator(".scroll").focus()
     page.keyboard.press("ArrowUp")
     page.keyboard.press("ArrowUp")
-    check("arrow keys walk through the details", wait(page, "document.querySelectorAll('.row[aria-selected=true]').length === 1 && !document.getElementById('details').hidden"), page.inner_text("body")[:300])
+    check("arrow keys walk through the details", wait(page, "document.querySelectorAll('.row[aria-selected=true]:not([hidden])').length === 1 && !document.getElementById('details').hidden"), page.inner_text("body")[:300])
     check("the bars make room for the details", wait(page, "(() => { const right = document.querySelector('.plot').getBoundingClientRect().right + 1; return [...document.querySelectorAll('.plot > div:not([hidden])')].every(b => b.getBoundingClientRect().right <= right); })()"))
     page.keyboard.press("/")
     check("/ leads to the search", page.evaluate("document.activeElement.matches('.bar input')"))
 
     # --- A database that cannot be read for a while ---
     file = f"{lens.home}/blood-lens/live-{PORT}.sqlite"
+    known = len(troubles)
     os.rename(file, file + ".away")
     check("the page says when it cannot read logs", wait(page, "document.getElementById('status').innerText === 'New logs cannot be read'", 8), page.inner_text("#status"))
     os.rename(file + ".away", file)
     check("and when it can again", wait(page, "['Live', 'Paused'].includes(document.getElementById('status').innerText)", 8), page.inner_text("#status"))
+    # The pages with metrics ask every few seconds, and were rightly told that it cannot be read.
+    troubles[known:] = [t for t in troubles[known:] if "status of 503" not in t]
 
     # --- Another run ---
     with page.expect_download() as download:
@@ -385,7 +391,7 @@ with sync_playwright() as play:
     saved = os.path.join(tempfile.mkdtemp(), "saved.sqlite")
     download.value.save_as(saved)
     check("the session is saved as a file", download.value.suggested_filename.endswith(".sqlite") and open(saved, "rb").read(15) == b"SQLite format 3", download.value.suggested_filename)
-    check("no errors in the browser's console", [t for t in troubles if "400" not in t and "404" not in t] == [], troubles)
+    check("no errors in the browser's console", [t for t in troubles if "status of 400" not in t and "status of 404" not in t] == [], troubles)
     lens.stop()
     check("the page says when blood-lens is gone", wait(page, "document.getElementById('status').innerText.startsWith('Not connected')", 8), page.inner_text("#status"))
     lens = Lens()
