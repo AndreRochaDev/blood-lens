@@ -22,6 +22,8 @@ fn open_when_free(path: str, key: std.crypto.SipKey) -> bsqlite.Database needs {
 }
 
 pub fn Reader.open(path: str) -> Reader needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError } {
+    // On a Mac, bsqlite takes a missing file for a locked one and keeps trying for seconds.
+    if !(std.sys.Fs.exists(path) ?? true) { fail StoreError { reason: "the file is not there" } }
     let key = hash_key()?
     let db = open_when_free(path, key) catch { e => fail broken(e) }
     db.set_busy_timeout(std.time.millis(LOCK_WAIT_MS))
