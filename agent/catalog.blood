@@ -125,5 +125,5 @@ pub fn catalog() -> mcp.Catalog fails { mcp.Error } { mcp.Catalog.new(tools: too
 
 pub fn session_config() -> mcp.Session.Config {
     // No question is long, and what an agent sends stays in memory until it is answered.
-    mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), max_message_bytes: 1_048_576, ..mcp.Session.Config.new("blood-lens", "0.1.0") }
+    mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), max_message_bytes: 1_048_576, ..mcp.Session.Config.new("blood-lens", "0.1.1") }
 }
