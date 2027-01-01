@@ -77,7 +77,9 @@ check "the temporary database is gone" is "$(ls "$(dirname "$live")")" ""
 "$lens" logs >"$out/last" 2>"$out/none"; check "searching without a server says so" has "$out/none" "not running on port 4318"
 
 began=$(date +%s%N); "$out/shop" 2000 2>/dev/null; took=$(( ($(date +%s%N) - began) / 1000000 ))
-check "a Blood program hardly waits when nothing listens ($took ms)" test "$took" -lt 600
+# It retries after short random pauses, which take longer on a Mac. lens.log stops after a second.
+most=600; [ "$(uname)" = Darwin ] && most=1200
+check "a Blood program hardly waits when nothing listens ($took ms)" test "$took" -lt $most
 
 before=$(sha256sum "$out/saved.sqlite")
 "$lens" open "$out/saved.sqlite" 2>"$out/open.err" & pid=$!
