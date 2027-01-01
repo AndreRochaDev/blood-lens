@@ -27,6 +27,8 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: docker build -t blood-lens-dev - < dev/Dockerfile
+      - name: Lint
+        run: $IN_IMAGE blood lint lens.core lens.store lens.ingest lens.web lens.agent lens.tui lens.cli lens.log
       - name: Unit tests
         run: $IN_IMAGE bash -c 'set -e; for p in core store ingest web agent tui cli log; do echo "== $p"; blood test "lens.$p"; done'
       - name: End-to-end tests

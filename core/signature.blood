@@ -49,20 +49,21 @@ fn words_of(f: std.json.Field) -> str fails { std.json.Bad } {
     if f.value.kind()? == .Str { f.value.as_str()? } else { std.text.from_utf8_lossy(f.value.raw()?) }
 }
 
-fn read_mark(attributes: str) -> Mark {
+fn marked(attributes: str) -> Mark fails { std.json.Bad } {
     let mark = Mark {}
     let c = std.json.Cursor.new(attributes)
-    try {
-        while c.next_field()? is .Some(f) {
-            if f.key_eq("http.response.status_code") || f.key_eq("http.status_code") { mark.status = words_of(f)? }
-            else if f.key_eq("http.request.method") || f.key_eq("http.method") { mark.method = words_of(f)? }
-            else if f.key_eq("http.route") { mark.route = words_of(f)? }
-            else if f.key_eq("url.path") || f.key_eq("http.target") { mark.path = words_of(f)? }
-            else if f.key_eq("exception.type") || f.key_eq("error.type") { mark.exception = words_of(f)? }
-        }
-    } catch { std.json.Bad { .. } => () }
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("http.response.status_code") || f.key_eq("http.status_code") { mark.status = words_of(f)? }
+        else if f.key_eq("http.request.method") || f.key_eq("http.method") { mark.method = words_of(f)? }
+        else if f.key_eq("http.route") { mark.route = words_of(f)? }
+        else if f.key_eq("url.path") || f.key_eq("http.target") { mark.path = words_of(f)? }
+        else if f.key_eq("exception.type") || f.key_eq("error.type") { mark.exception = words_of(f)? }
+    }
     mark
 }
+
+/// Damaged attributes say nothing, so that only the message counts.
+fn read_mark(attributes: str) -> Mark { marked(attributes) catch { std.json.Bad { .. } => Mark {} } }
 
 fn push_mark(part: str, mut shape: std.bytes.Bytes) {
     shape.push_byte(0)
