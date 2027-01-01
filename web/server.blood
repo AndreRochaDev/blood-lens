@@ -87,8 +87,8 @@ fn work(path: str, run: str, agents: std.sync.Shared<std.sync.Mutex<mcp.http.Ser
 /// What the page needs to know about the program behind it.
 fn describe(from: From) -> str {
     match from {
-        .Receiver { address } => "{\"version\":\"0.1.1\",\"receiver\":${std.json.encode(address)}}"
-        .Saved { name } => "{\"version\":\"0.1.1\",\"saved\":${std.json.encode(name)}}"
+        .Receiver { address } => "{\"version\":\"0.1.2\",\"receiver\":${std.json.encode(address)}}"
+        .Saved { name } => "{\"version\":\"0.1.2\",\"saved\":${std.json.encode(name)}}"
     }
 }
 

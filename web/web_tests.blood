@@ -186,6 +186,6 @@ test "a session can be saved from the page, and a saved one says so" {
         let file = get(server, "/api/v1/snapshot")
         assert file.status == 200 && body(file).starts_with("SQLite format 3")
         assert from_site(server, "/api/v1/snapshot", "cross-site", "no-cors") == 403
-        assert body(get(server, "/api/v1/info")) == "{\"version\":\"0.1.1\",\"saved\":\"crash \\\"1\\\".sqlite\"}"
+        assert body(get(server, "/api/v1/info")) == "{\"version\":\"0.1.2\",\"saved\":\"crash \\\"1\\\".sqlite\"}"
     }
 }
