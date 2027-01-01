@@ -368,7 +368,7 @@ with sync_playwright() as play:
     page.keyboard.press("ArrowUp")
     page.keyboard.press("ArrowUp")
     check("arrow keys walk through the details", wait(page, "document.querySelectorAll('.row[aria-selected=true]').length === 1 && !document.getElementById('details').hidden"), page.inner_text("body")[:300])
-    check("the bars make room for the details", page.evaluate("(() => { const right = document.querySelector('.plot').getBoundingClientRect().right + 1; return [...document.querySelectorAll('.plot > div:not([hidden])')].every(b => b.getBoundingClientRect().right <= right); })()"))
+    check("the bars make room for the details", wait(page, "(() => { const right = document.querySelector('.plot').getBoundingClientRect().right + 1; return [...document.querySelectorAll('.plot > div:not([hidden])')].every(b => b.getBoundingClientRect().right <= right); })()"))
     page.keyboard.press("/")
     check("/ leads to the search", page.evaluate("document.activeElement.matches('.bar input')"))
 
