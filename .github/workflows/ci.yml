@@ -1,4 +1,4 @@
-# Runs the tests on Linux, in the same image that development uses (dev/Dockerfile), and on a Mac.
+# Runs the tests on Linux, in the same image that development uses, dev/Dockerfile. See mac.yml for Macs.
 name: CI
 
 on:
@@ -35,59 +35,3 @@ jobs:
         run: $IN_IMAGE bash -c 'set -e; for p in core store ingest web agent tui cli log; do echo "== $p"; blood test "lens.$p"; done'
       - name: End-to-end tests
         run: $IN_IMAGE bash dev/e2e.sh
-
-  mac:
-    name: macOS 15, Apple Silicon
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Blood
-        run: |
-          version=$(sed -n 's/^ARG BLOOD_VERSION=//p' dev/Dockerfile)
-          base=https://github.com/anomalyco/blood/releases/download/v$version
-          archive=blood-$version-macos-arm64.tar.gz
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "$base/$archive"
-          curl -fsSL "$base/SHA256SUMS.txt" | grep "  $archive\$" | shasum -a 256 -c -
-          mkdir blood && tar -xzf "$archive" -C blood
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - name: Install what the end-to-end tests need
-        run: |
-          brew install --quiet coreutils
-          python3 -m venv "$RUNNER_TEMP/clients"
-          "$RUNNER_TEMP/clients/bin/pip" install --quiet $(grep -oE '[a-z0-9-]+==[0-9.]+' dev/Dockerfile)
-          "$RUNNER_TEMP/clients/bin/playwright" install --only-shell chromium
-          echo "$RUNNER_TEMP/clients/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
-      - name: Fetch the packages
-        run: blood pkg fetch
-      - name: Unit tests
-        run: for p in core store ingest web agent tui cli log; do echo "== $p"; blood test "lens.$p"; done
-      - name: End-to-end tests
-        run: bash dev/e2e.sh
-      - name: Build the download
-        run: bash dev/release_mac.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: mac-download
-          path: out/release-mac/*.tar.gz
-          if-no-files-found: error
-
-  mac-newer:
-    name: The download on macOS 26
-    needs: mac
-    runs-on: macos-26
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: mac-download
-          path: out/release-mac
-      - name: Try it
-        run: bash dev/release_mac.sh out/release-mac/*.tar.gz
